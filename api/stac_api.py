@@ -2,7 +2,7 @@
 stac_api.py  –  STAC API Hilfsfunktionen für ch.swisstopo.spezialbefliegungen
 
 Importiert von GUI_STAC_GDWH_delete.py.
-Direkt nutzbar: python stac_api.py  (gibt Kurzinfo aus)
+Kurzinfo im Projektordner:  python -m api.stac_api
 """
 
 import atexit
@@ -13,8 +13,10 @@ import ssl
 import tempfile
 import certifi
 import requests
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from typing import Dict, List, Optional, Tuple, Union
+
+from .listfile import clean_list_line
 
 
 # Firmenproxy für externe Verbindungen (data.geo.admin.ch / sys-data.int.bgdi.ch)
@@ -432,8 +434,102 @@ def asset_area(asset: Dict) -> str:
     return parse_asset_description(asset.get("description", "")).get("Area", "")
 
 
+# ─── Asset-HREF-Listen (Löschen per TXT-Liste) ────────────────────────────────
+
+# Asset-HREFs liegen auf dem Host der API-Umgebung, Pfad /{collection}/{item}/{asset},
+# der Asset-Key ist der Dateiname (live geprüft 2026-12-21, INT und PROD), z.B.
+#   https://data.geo.admin.ch/ch.swisstopo.spezialbefliegungen/
+#       kry-2010-10-06t11260000/kry-2010-10-06t11260000-dsm-raster.tif
+# Item-ID und Asset-Key müssen mit Buchstabe/Ziffer beginnen und dürfen nur
+# [A-Za-z0-9._-] enthalten: so gelangt z.B. ".." oder "%2e" nie in den
+# DELETE-Pfad (urljoin würde ".." auflösen).
+_HREF_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]*")
+
+# Eintrag einer HREF-Liste: (href, item_id, asset_key)
+HrefEntry = Tuple[str, str, str]
+
+
+def env_host(env: str) -> str:
+    """Host der Umgebung, z.B. 'data.geo.admin.ch' für PROD."""
+    return urlsplit(ENVIRONMENTS[env]).netloc.lower()
+
+
+def parse_asset_href(href: str, env: str) -> Tuple[str, str]:
+    """Zerlegt eine Asset-HREF in (item_id, asset_key).
+
+    Wirft ValueError mit verständlichem Grund, wenn die HREF nicht zur
+    gewählten Umgebung, zur Collection oder zum Pfadschema passt. Die Prüfung
+    gegen den Host verhindert, dass eine PROD-Liste auf INT (oder umgekehrt)
+    gleichnamige Assets löscht."""
+    parts = urlsplit(href)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise ValueError("keine https-URL")
+    host = parts.netloc.lower()
+    if host != env_host(env):
+        other = next((e for e in ENVIRONMENTS if env_host(e) == host), None)
+        if other:
+            raise ValueError(f"HREF gehört zu {other}, gewählte Umgebung ist {env}")
+        raise ValueError(f"fremder Host {parts.netloc} (erwartet {env_host(env)})")
+    if parts.query or parts.fragment:
+        raise ValueError("HREF mit ?… oder #… – nur die reine Asset-URL angeben")
+    segments = parts.path[1:].split("/")
+    if len(segments) != 3:
+        raise ValueError(f"kein Asset-Pfad /{COLLECTION_ID}/<item>/<asset>")
+    collection, item_id, asset_key = segments
+    if collection != COLLECTION_ID:
+        raise ValueError(f"andere Collection: {collection}")
+    for name, value in (("Item-ID", item_id), ("Asset-Key", asset_key)):
+        if not _HREF_SEGMENT_RE.fullmatch(value):
+            raise ValueError(f"unzulässige Zeichen in {name}: {value}")
+    return item_id, asset_key
+
+
+def parse_asset_hrefs(text: str, env: str
+                      ) -> Tuple[List[HrefEntry], List[str], List[Tuple[int, str, str]]]:
+    """Liest Asset-HREFs aus Text, eine HREF pro Zeile.
+
+    Leerzeilen werden übersprungen, Ränder wie bei den DatapackageIDs bereinigt
+    (listfile.clean_list_line). Doppelte (gleiches Item + Asset) nur einmal.
+    Rückgabe: (einträge [(href, item_id, asset_key)], doppelte HREFs,
+    ungültige als (Zeilennummer, Inhalt, Grund))."""
+    entries: List[HrefEntry] = []
+    duplicates: List[str] = []
+    invalid: List[Tuple[int, str, str]] = []
+    seen = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        href = clean_list_line(line)
+        if not href:
+            continue
+        try:
+            item_id, asset_key = parse_asset_href(href, env)
+        except ValueError as exc:
+            invalid.append((line_no, href, str(exc)))
+            continue
+        if (item_id, asset_key) in seen:
+            duplicates.append(href)
+            continue
+        seen.add((item_id, asset_key))
+        entries.append((href, item_id, asset_key))
+    return entries, duplicates, invalid
+
+
+def asset_href_problem(item: Optional[Dict], href: str, asset_key: str) -> str:
+    """Prüft eine HREF gegen das aktuelle STAC-Item (get_item_direct).
+    Gibt '' zurück, wenn das Asset mit genau dieser HREF existiert, sonst den
+    Grund, weshalb es nicht gelöscht werden soll."""
+    if item is None:
+        return "Item nicht gefunden (404) – evtl. bereits gelöscht"
+    asset = item.get("assets", {}).get(asset_key)
+    if asset is None:
+        return "Asset nicht im Item – evtl. bereits gelöscht"
+    stac_href = asset.get("href", "")
+    if stac_href != href:
+        return f"HREF weicht von STAC ab: {stac_href or '(leer)'}"
+    return ""
+
+
 if __name__ == "__main__":
     print("stac_api.py – STAC API Modul")
     print(f"  Collection:  {COLLECTION_ID}")
     print(f"  Umgebungen:  {list(ENVIRONMENTS.keys())}")
-    print(f"  Endpunkte:   DELETE asset, DELETE item, GET items")
+    print("  Endpunkte:   DELETE asset, DELETE item, GET items")

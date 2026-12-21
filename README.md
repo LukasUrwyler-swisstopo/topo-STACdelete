@@ -9,7 +9,7 @@ Löscht Daten gezielt aus **STAC** (Collection `ch.swisstopo.spezialbefliegungen
 | Tab | Was wird gelöscht? | Anmeldung |
 |---|---|---|
 | **GDWH Imports** | Imports (DataPackages) – per DatapackageID-Liste im Tool oder manuell in der GDWH-API (Swagger) | Windows-Anmeldung (automatisch) |
-| **STAC Items & Assets** | Assets – und Items, die dadurch leer werden | STAC-Zugangsdaten (`secrets/stac_credentials.json`) |
+| **STAC Items & Assets** | Assets – und Items, die dadurch leer werden – per Auswahl im Monitor-Fenster oder per HREF-Liste | STAC-Zugangsdaten (`secrets/stac_credentials.json`) |
 
 Die Daten fliessen GDWH → automatischer STAC-Upload. Bei einem Re-Import müssen deshalb meist **beide** Systeme bereinigt werden.
 
@@ -82,7 +82,16 @@ Das Terminal im Fenster zeigt pro ID den **Code** (200, 400, 401, 404 …) und d
 
 ## Tab „STAC Items & Assets“ – Assets löschen
 
-### Schritt für Schritt
+Der Tab hat zwei Buttons:
+
+- **STAC Assets via Monitor wählen und löschen …** – öffnet ein eigenes Fenster: ITEM-Liste laden, filtern, prüfen und die Assets im Baum ankreuzen (siehe unten).
+- **STAC Assets per TXT-Liste löschen …** – löscht die Assets einer Liste von Asset-HREFs, ohne die ganze ITEM-Liste zu laden (siehe [unten](#stac-assets-per-txt-liste-löschen-)).
+
+In beiden Fällen gilt: Wird ein Item durch die Löschung ganz leer, löscht das Tool es automatisch mit – die [Sicherheitsabfrage](#sicherheitsabfrage) zeigt das vorher an.
+
+> Wird ein Asset aus STAC gelöscht, muss auch das Datenpaket im GDWH gelöscht werden: zugehörige DatapackageID prüfen und den Import im Tab „GDWH Imports“ löschen. Darauf weist auch der Hinweis oben im Tab hin.
+
+### Monitor-Fenster – Schritt für Schritt
 
 1. **Umgebung wählen** (INT/PROD) → **Credentials laden**. Der Button wird grün („Credentials geladen“), sobald die Zugangsdaten gelesen sind.
 2. **ITEM-Liste laden** – holt die ganze Collection, das kann etwas dauern. Danach heisst der Button „ITEM-Liste aktualisieren“.
@@ -96,7 +105,7 @@ Das Terminal im Fenster zeigt pro ID den **Code** (200, 400, 401, 404 …) und d
 5. **Assets ankreuzen** – einzeln oder mit **Alle auswählen**.
 6. **Ausgewählte Assets löschen …** → [Sicherheitsabfrage](#sicherheitsabfrage) bestätigen.
 
-Wird ein Item durch die Löschung ganz leer, löscht das Tool es automatisch mit – die Sicherheitsabfrage zeigt das vorher an. Erfolgreich gelöschte Einträge verschwinden aus der Liste, fehlgeschlagene bleiben für einen neuen Versuch stehen.
+Erfolgreich gelöschte Einträge verschwinden aus der Liste, fehlgeschlagene bleiben für einen neuen Versuch stehen. Schliessen blendet das Fenster nur aus – geladene Liste, Auswahl und Log bleiben beim erneuten Öffnen erhalten. Während einer Löschung lässt es sich nicht schliessen.
 
 ### Weitere Ansichten und Abkürzungen
 
@@ -107,6 +116,22 @@ Wird ein Item durch die Löschung ganz leer, löscht das Tool es automatisch mit
 - **STAC Browser öffnen** (Abschnitt 1) öffnet die Collection im STAC Browser und kopiert den Link.
 
 > **Gelöscht, aber noch sichtbar?** Ein gelöschtes Asset bleibt bis ca. **15 Minuten** in der ITEM-Liste und über seinen Download-Link erreichbar. Das ist eine Verzögerung auf Seite STAC (Katalog und Speicher), kein Fehler – nach 15 Minuten neu laden.
+
+### STAC Assets per TXT-Liste löschen …
+
+Löscht Assets anhand ihrer HREF (Download-URL) – praktisch, wenn die betroffenen Dateien schon bekannt sind.
+
+1. **Umgebung** wählen: INT (Vorgabe) oder PROD. Die Credentials werden automatisch aus `secrets/stac_credentials.json` geladen.
+2. **TXT-Datei wählen …** – eine Asset-HREF pro Zeile, wie sie im STAC steht (Rechtsklick → „URL kopieren“ im Monitor-Fenster):
+   ```text
+   https://data.geo.admin.ch/ch.swisstopo.spezialbefliegungen/kry-2010-10-06t11260000/kry-2010-10-06t11260000-dsm-raster.tif
+   https://data.geo.admin.ch/ch.swisstopo.spezialbefliegungen/kry-2010-10-06t11260000/kry-2010-10-06t11260000-dsm-hillshade.tif
+   ```
+   Leerzeilen und Leerzeichen stören nicht, doppelte HREFs werden nur einmal gesendet. Rot angezeigt und ignoriert werden Zeilen, die keine Asset-HREF der gewählten Umgebung sind – z.B. eine PROD-HREF (`data.geo.admin.ch`), während INT (`sys-data.int.bgdi.ch`) gewählt ist.
+3. Das Tool **prüft jede HREF automatisch gegen STAC**: Item vorhanden, Asset vorhanden, HREF identisch. Nicht passende HREFs (z.B. bereits gelöscht) werden rot angezeigt und nicht gesendet. Enthält die Liste alle Assets eines Items, steht im Terminal, dass das Item mitgelöscht wird.
+4. **Assets löschen …** → [Sicherheitsabfrage](#sicherheitsabfrage) bestätigen.
+
+Das Terminal zeigt pro Asset den HTTP-Code bzw. den Fehlergrund; ein offener Upload („upload in progress“) wird wie im Monitor-Fenster abgebrochen und die Löschung wiederholt. Ein Fehler stoppt die übrigen Assets nicht, **Stopp** bricht nach dem laufenden Request ab. Danach bleiben nur die nicht gelöschten HREFs geladen. Ist im Monitor-Fenster eine ITEM-Liste derselben Umgebung geladen, verschwinden die gelöschten Assets auch dort.
 
 ---
 
@@ -125,7 +150,8 @@ Während eine Löschung läuft, lässt sich die Umgebung nicht wechseln.
 Im Ordner `logs/` (nicht in Git):
 
 - `stac_gdwh_delete_JJJJ-MM-TT.log` – Tagesprotokoll
-- `LOG_STAC_<INT|PROD>_<Jahr>_<Area>_<Datum>.log` – ein Protokoll pro Löschvorgang
+- `LOG_STAC_<INT|PROD>_<Jahr>_<Area>_<Datum>.log` – ein Protokoll pro Löschvorgang im Monitor-Fenster
+- `LOG_STAC_<INT|PROD>_HREF_<Listenname>_<Datum>.log` – STAC-Löschungen per HREF-Liste
 - `LOG_GDWH_<INT|PROD>_<GDS>_<Datum>.log` – GDWH-Löschungen per ID-Liste (ID, Code, Response body)
 
 ## Probleme und Lösungen
@@ -139,6 +165,8 @@ Im Ordner `logs/` (nicht in Git):
 | GDWH-ID-Liste: Code 400 „must have the status 'Imported'“ | DataPackage ist nicht (mehr) im Status *Imported*, z.B. bereits gelöscht. |
 | STAC: „Credentials laden“ meldet einen Fehler | Gibt es `secrets/stac_credentials.json`, und ist sie wie oben aufgebaut? |
 | STAC: gelöschtes Asset noch sichtbar | ca. 15 Minuten warten, dann neu laden. |
+| STAC-HREF-Liste: „HREF gehört zu PROD, gewählte Umgebung ist INT“ | Oben die passende Umgebung wählen – die Liste wird dann neu geprüft. |
+| STAC-HREF-Liste: „HREF weicht von STAC ab“ | Item und Asset-Key stimmen, die URL aber nicht – HREF im Monitor-Fenster kopieren (Rechtsklick → URL kopieren). |
 
 ---
 
@@ -151,6 +179,7 @@ Im Ordner `logs/` (nicht in Git):
 - **STAC API** – INT `sys-data.int.bgdi.ch`, PROD `data.geo.admin.ch`
   - Lesen über v1, Löschen vorerst über v0.9: v1 akzeptiert keine Basic Auth mehr, nur noch JWT (AWS Cognito)
   - Verbindung über den Bundes-Proxy, ausserhalb des Bundesnetzes automatisch direkt
+  - Asset-HREF: `https://{Host}/ch.swisstopo.spezialbefliegungen/{itemId}/{assetKey}` – die HREF-Liste wird daraus in `DELETE …/collections/…/items/{itemId}/assets/{assetKey}` übersetzt; vorher `GET …/items/{itemId}` zum Abgleich
 - Koordinaten in LV95 (EPSG:2056)
 
 ### Tests

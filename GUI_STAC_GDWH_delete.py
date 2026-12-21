@@ -3,6 +3,11 @@ GUI_STAC_GDWH_delete.py  –  STAC / GDWH Deleting-Tool
 
 Tab 1 – STAC Items & Assets:
   Löscht Assets/Items aus der Collection "ch.swisstopo.spezialbefliegungen".
+  - «STAC Assets via Monitor wählen und löschen»: eigenes Fenster mit
+    ITEM-Liste, Filtern, Prüfung und Auswahl im Baum.
+  - «STAC Assets per TXT-Liste löschen»: löscht Assets anhand einer TXT-Datei
+    mit Asset-HREFs (eine pro Zeile); jede HREF wird vorher gegen STAC geprüft.
+  Leer gewordene Items werden in beiden Fällen mitgelöscht.
   Credentials: secrets/stac_credentials.json
   Format: {"INT": {"username": "...", "password": "..."}, "PROD": {...}}
 
@@ -42,7 +47,9 @@ from api.stac_api import (
     delete_asset, delete_item, check_asset_info, asset_area, browser_url,
     stac_item_year, stac_item_area, stac_item_acq_date,
     list_asset_uploads, abort_asset_upload,
+    parse_asset_hrefs, asset_href_problem, HrefEntry,
 )
+from api.listfile import read_list_text
 from api.gdwh_api import (
     GDWH_ENVIRONMENTS, GDWH_DELETE_GDS_KEYS,
     read_datapackage_id_file, is_plausible_email,
@@ -176,6 +183,84 @@ def _set_titlebar_dark(win: tk.Misc, dark: bool):
         ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
     except Exception:
         pass
+
+
+# ─── STAC: Credentials und Löschen mit Upload-Rettung ─────────────────────────
+# Gemeinsam genutzt vom Monitor-Fenster und von «per TXT-Liste löschen».
+
+_STAC_CRED_FILE = Path(__file__).parent / "secrets" / "stac_credentials.json"
+
+
+def load_stac_credentials(env: str) -> Tuple[str, str]:
+    """Liest (Benutzer, Passwort) der Umgebung aus secrets/stac_credentials.json."""
+    with open(_STAC_CRED_FILE, encoding="utf-8") as f:
+        cfg = json.load(f)
+    try:
+        return cfg[env]["username"], cfg[env]["password"]
+    except (KeyError, TypeError):
+        raise ValueError(f'Eintrag "{env}" mit username/password fehlt in {_STAC_CRED_FILE}')
+
+
+def _recover_stuck_upload(base_url: str, auth: Tuple, iid: str, ak: str,
+                          session_logger: logging.Logger, env: str,
+                          log_fn) -> Tuple[bool, int, str]:
+    """Rettet einen an 'has still an upload in progress' gescheiterten
+    Asset-Löschversuch: listet offene Multipart-Uploads des Assets (STAC
+    Upload-Extension), bricht sie ab und versucht die Löschung danach
+    einmal erneut. Gibt das Ergebnis des finalen Löschversuchs zurück
+    (unverändert wie ein normaler delete_asset()-Aufruf).
+    log_fn erhält Zeilen mit abschliessendem Zeilenumbruch."""
+    log_fn(f"    [Upload] offener Upload erkannt – prüfe Uploads für {ak} …\n")
+    list_ok, list_code, uploads = list_asset_uploads(base_url, auth, iid, ak)
+    if not list_ok:
+        log_fn(f"    [Upload] Liste nicht abrufbar (HTTP {list_code}): {uploads}\n")
+        session_logger.warning(
+            f"[STAC UPLOAD-LIST FAIL] {env}/{iid}/{ak}  HTTP {list_code}  {uploads}")
+        return False, list_code, f"Upload-Liste nicht abrufbar: {uploads}"
+    if not uploads:
+        log_fn("    [Upload] keine offenen Uploads gefunden (Status in-progress).\n")
+        return False, 0, "kein offener Upload gefunden (Ursache unklar)"
+
+    aborted_any = False
+    for up in uploads:
+        upload_id = up.get("upload_id") if isinstance(up, dict) else None
+        status    = up.get("status", "?") if isinstance(up, dict) else "?"
+        if not upload_id:
+            log_fn(f"    [Upload] unerwartetes Format: {up}\n")
+            continue
+        log_fn(f"    [Upload {upload_id}] Status={status} → breche ab …\n")
+        ab_ok, ab_code, ab_reason = abort_asset_upload(base_url, auth, iid, ak, upload_id)
+        if ab_ok:
+            aborted_any = True
+            log_fn(f"    [Upload {upload_id}] abgebrochen (HTTP {ab_code}).\n")
+            session_logger.info(
+                f"[STAC UPLOAD ABORT OK] {env}/{iid}/{ak}/{upload_id}  HTTP {ab_code}")
+        else:
+            log_fn(f"    [Upload {upload_id}] Abbruch fehlgeschlagen "
+                   f"(HTTP {ab_code}): {ab_reason}\n")
+            session_logger.warning(
+                f"[STAC UPLOAD ABORT FAIL] {env}/{iid}/{ak}/{upload_id}"
+                f"  HTTP {ab_code}  {ab_reason}")
+
+    if not aborted_any:
+        return False, 0, "Upload(s) gefunden, Abbruch aber fehlgeschlagen"
+
+    log_fn(f"    [Retry] Lösche {ak} erneut …\n")
+    return delete_asset(base_url, auth, iid, ak)
+
+
+def delete_asset_with_recovery(base_url: str, auth: Tuple, iid: str, ak: str,
+                               session_logger: logging.Logger, env: str,
+                               log_fn) -> Tuple[bool, int, str]:
+    """delete_asset(); scheitert es an einem offenen Upload, wird dieser
+    abgebrochen und die Löschung einmal wiederholt (_recover_stuck_upload).
+    Netzwerkfehler werden weitergereicht."""
+    success, code, reason = delete_asset(base_url, auth, iid, ak)
+    if not success and reason and "upload" in reason.lower() \
+            and "progress" in reason.lower():
+        success, code, reason = _recover_stuck_upload(
+            base_url, auth, iid, ak, session_logger, env, log_fn)
+    return success, code, reason
 
 
 # ─── Bestätigungs-Dialoge (STAC / GDWH) ───────────────────────────────────────
@@ -317,7 +402,7 @@ class GdwhConfirmDialog(_BaseConfirmDialog):
                 "permanent gelöscht (wie «DELETE imports» in Swagger).")
 
 
-# ─── GDWH: Löschen per DatapackageID-Liste ────────────────────────────────────
+# ─── Pop-ups «Löschen per TXT-Liste» (GDWH-IDs, STAC-HREFs) ──────────────────
 
 # Das Terminal ist in beiden Themes dunkel (log_bg) → Farben immer aus DARK,
 # sonst wären z.B. das dunkle Grün/Rot des hellen Themes kaum lesbar.
@@ -325,24 +410,31 @@ _TERM_TAG_COLORS = {"ok": DARK["ok"], "err": DARK["err"],
                     "hint": DARK["hint"], "dim": DARK["fg_dim"]}
 
 
-class GdwhIdListDialog(tk.Toplevel):
-    """Pop-up «delete via DatapackageID-List»: löscht Imports eines GDS anhand
-    einer TXT-Datei mit DataPackage-IDs (eine pro Zeile), wie «DELETE imports»
-    in Swagger. Das Terminal zeigt pro ID den Code und den Response body.
+class _ListDeleteDialog(tk.Toplevel):
+    """Gemeinsame Basis der Pop-ups, die anhand einer TXT-Liste löschen:
+    Umgebungswahl, Dateiwahl, Terminal, Fortschritt sowie Lösch- und
+    Schliessen-/Stopp-Button.
 
-    Die IDs laufen nacheinander in einem Worker-Thread; ein Fehler stoppt den
-    Rest nicht. Danach bleiben nur die nicht gelöschten IDs geladen, damit ein
-    neuer Versuch nichts doppelt sendet."""
+    Unterklassen setzen die Klassenattribute und liefern _build_inputs(),
+    _load_file(), _update_state() und _start(). Netzwerkarbeit läuft in einem
+    Worker-Thread: die Unterklasse setzt dabei _running und prüft _stop."""
+
+    _TITLE      = ""
+    _ENVS: Dict[str, str] = {}      # Umgebung → Basis-URL (Anzeige)
+    _DEL_LABEL  = ""
+    _FILE_TITLE = ""
+    _FILE_HINT  = ""
+    _TERM_INTRO = ""
+    _LBL_GRID   = dict(column=0, sticky="w", padx=(0, 12), pady=5)
 
     def __init__(self, app: "KryDeleteApp"):
         super().__init__(app)
         self._app     = app
         self._T       = DARK if app._dark else LIGHT
-        self._ids: List[str] = []
         self._running = False
         self._stop    = threading.Event()
 
-        self.title("GDWH  –  delete via DatapackageID-List")
+        self.title(self._TITLE)
         self.configure(bg=self._T["panel"])
         self.minsize(860, 620)
         self.transient(app)
@@ -360,16 +452,14 @@ class GdwhIdListDialog(tk.Toplevel):
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
-        body.rowconfigure(5, weight=1)
-        lbl_grid = dict(column=0, sticky="w", padx=(0, 12), pady=5)
 
         # Umgebung
-        ttk.Label(body, text="Umgebung:").grid(row=0, **lbl_grid)
+        ttk.Label(body, text="Umgebung:").grid(row=0, **self._LBL_GRID)
         env_row = ttk.Frame(body)
         env_row.grid(row=0, column=1, sticky="w")
         self._env_var = tk.StringVar(value="INT")
         self._env_rbs = []
-        for env in GDWH_ENVIRONMENTS:
+        for env in self._ENVS:
             rb = ttk.Radiobutton(env_row, text=env, value=env, variable=self._env_var,
                                  command=self._on_env_change)
             rb.pack(side="left", padx=(0, 12))
@@ -377,67 +467,33 @@ class GdwhIdListDialog(tk.Toplevel):
         self._env_lbl = tk.Label(env_row, bg=T["panel"])
         self._env_lbl.pack(side="left", padx=(8, 0))
 
-        # GDS
-        ttk.Label(body, text="GDS:").grid(row=1, **lbl_grid)
-        gds_row = ttk.Frame(body)
-        gds_row.grid(row=1, column=1, sticky="w")
-        self._gds_var = tk.StringVar()
-        self._gds_cb  = ttk.Combobox(gds_row, textvariable=self._gds_var, width=18,
-                                     values=GDWH_DELETE_GDS_KEYS, state="readonly")
-        self._gds_cb.pack(side="left")
-        self._gds_cb.bind("<<ComboboxSelected>>", lambda _: self._update_state())
-        ttk.Label(gds_row, style="Hint.TLabel",
-                  text="SB_DSM_PUNKTWOLKE löscht nur das Team GDWH (ReleaseKey)"
-                  ).pack(side="left", padx=(12, 0))
+        row = self._build_inputs(body, 1)
 
-        # DatapackageID-Liste
-        ttk.Label(body, text="DatapackageIDs:").grid(row=2, **lbl_grid)
-        file_row = ttk.Frame(body)
-        file_row.grid(row=2, column=1, sticky="ew")
-        self._file_btn = ttk.Button(file_row, text="TXT-Datei wählen …",
-                                    command=self._choose_file)
-        self._file_btn.pack(side="left")
-        self._path_lbl = ttk.Label(
-            file_row, style="Dim.TLabel",
-            text="keine Datei gewählt  –  eine ID pro Zeile, alle aus demselben GDS")
-        self._path_lbl.pack(side="left", padx=(12, 0))
-        self._info_lbl = ttk.Label(body, text="", style="Dim.TLabel")
-        self._info_lbl.grid(row=3, column=1, sticky="w")
-
-        # E-Mail
-        ttk.Label(body, text="E-Mail:").grid(row=4, **lbl_grid)
-        mail_row = ttk.Frame(body)
-        mail_row.grid(row=4, column=1, sticky="w")
-        self._email_var   = tk.StringVar()
-        self._email_entry = ttk.Entry(mail_row, textvariable=self._email_var, width=40)
-        self._email_entry.pack(side="left")
-        ttk.Label(mail_row, text="optional  –  Benachrichtigung vom GDWH",
-                  style="Dim.TLabel").pack(side="left", padx=(12, 0))
-        self._email_var.trace_add("write", lambda *_: self._update_state())
-
-        # Terminal (Code + Response body wie in Swagger)
+        # Terminal
+        body.rowconfigure(row, weight=1)
         self._out = scrolledtext.ScrolledText(
             body, height=18, state="disabled", wrap="word",
             font=("Cascadia Mono", 9), relief="flat", borderwidth=0,
             bg=T["log_bg"], fg=T["log_fg"], insertbackground=T["log_fg"],
         )
-        self._out.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
+        self._out.grid(row=row, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
         for tag, color in _TERM_TAG_COLORS.items():
             self._out.tag_configure(tag, foreground=color)
         self._out.tag_configure("head", foreground=DARK["accent"],
                                 font=("Cascadia Mono", 9, "bold"))
-        self._term("Pro DatapackageID:  DELETE …/api/geodatasets/{gdsKey}/data/imports/"
-                   "{datapackageId}\nCode und Response body erscheinen hier – wie in Swagger.",
-                   "dim")
+        # Mausrad scrollt nur das Terminal – die globale Bindung des Haupt-
+        # fensters (bind_all) würde sonst das STAC-Monitor-Fenster mitscrollen
+        self._out.bind("<MouseWheel>", self._on_term_wheel)
+        self._term(self._TERM_INTRO, "dim")
 
         # Aktionen – Buttons zuerst packen, damit ein langer Statustext sie
         # nicht aus dem Fenster drückt
         btn_row = ttk.Frame(body)
-        btn_row.grid(row=6, column=0, columnspan=2, sticky="ew")
+        btn_row.grid(row=row + 1, column=0, columnspan=2, sticky="ew")
         self._close_btn = ttk.Button(btn_row, text="Schliessen", command=self._on_close_btn)
         self._close_btn.pack(side="right", padx=(8, 0))
         self._del_btn = tk.Button(
-            btn_row, text="IDs löschen …", relief="flat", padx=14, pady=6,
+            btn_row, text=self._DEL_LABEL, relief="flat", padx=14, pady=6,
             font=("Segoe UI", 10, "bold"), command=self._start,
         )
         self._del_btn.pack(side="right")
@@ -446,32 +502,38 @@ class GdwhIdListDialog(tk.Toplevel):
         self._status_lbl = ttk.Label(btn_row, text="")
         self._status_lbl.pack(side="left", padx=12)
 
+    def _build_inputs(self, body: ttk.Frame, row: int) -> int:
+        """Eigene Eingabezeilen ab Zeile row; gibt die nächste freie Zeile zurück."""
+        raise NotImplementedError
+
+    def _build_file_row(self, body: ttk.Frame, row: int, caption: str) -> int:
+        """Zeile «TXT-Datei wählen …» plus Info-Zeile darunter."""
+        ttk.Label(body, text=caption).grid(row=row, **self._LBL_GRID)
+        file_row = ttk.Frame(body)
+        file_row.grid(row=row, column=1, sticky="ew")
+        self._file_btn = ttk.Button(file_row, text="TXT-Datei wählen …",
+                                    command=self._choose_file)
+        self._file_btn.pack(side="left")
+        self._path_lbl = ttk.Label(file_row, style="Dim.TLabel",
+                                   text=f"keine Datei gewählt  –  {self._FILE_HINT}")
+        self._path_lbl.pack(side="left", padx=(12, 0))
+        self._info_lbl = ttk.Label(body, text="", style="Dim.TLabel")
+        self._info_lbl.grid(row=row + 1, column=1, sticky="w")
+        return row + 2
+
     # ── Zustand ───────────────────────────────────────────────────────────────
 
     def _on_env_change(self):
-        env = self._env_var.get()
+        env  = self._env_var.get()
         prod = env == "PROD"
         self._env_lbl.configure(
-            text=("⚠ PRODUKTION   " if prod else "") + GDWH_ENVIRONMENTS[env],
+            text=("⚠ PRODUKTION   " if prod else "") + self._ENVS[env],
             fg=self._T["err"] if prod else self._T["fg_dim"],
             font=("Segoe UI", 9, "bold" if prod else "normal"))
         self._update_state()
 
     def _update_state(self):
-        if self._running:
-            return
-        email = self._email_var.get().strip()
-        if not self._gds_var.get():
-            ready, msg = False, "GDS wählen"
-        elif not self._ids:
-            ready, msg = False, "TXT-Datei mit DatapackageIDs wählen"
-        elif email and not is_plausible_email(email):
-            ready, msg = False, "E-Mail-Adresse prüfen"
-        else:
-            ready, msg = True, (f"Bereit: {len(self._ids)} DataPackage(s)  ·  "
-                                f"{self._gds_var.get()}  ·  {self._env_var.get()}")
-        self._set_del_btn(ready)
-        self._status_lbl.configure(text=msg, style="TLabel" if ready else "Dim.TLabel")
+        raise NotImplementedError
 
     def _set_del_btn(self, enabled: bool):
         T = self._T
@@ -483,13 +545,11 @@ class GdwhIdListDialog(tk.Toplevel):
                                     disabledforeground=T["fg_dim"])
 
     def _lock(self, locked: bool):
-        """Eingaben während der Löschung sperren; Schliessen wird zu Stopp."""
+        """Eingaben während Prüfung/Löschung sperren; Schliessen wird zu Stopp."""
         state = "disabled" if locked else "normal"
         for rb in self._env_rbs:
             rb.configure(state=state)
-        self._gds_cb.configure(state="disabled" if locked else "readonly")
         self._file_btn.configure(state=state)
-        self._email_entry.configure(state=state)
         self._close_btn.configure(text="Stopp" if locked else "Schliessen", state="normal")
         if locked:
             self._set_del_btn(False)
@@ -511,14 +571,121 @@ class GdwhIdListDialog(tk.Toplevel):
             self._out.configure(state="disabled")
         self._ui(_do)
 
-    # ── ID-Liste laden ────────────────────────────────────────────────────────
+    def _on_term_wheel(self, event):
+        self._out.yview_scroll(-1 * (event.delta // 120), "units")
+        return "break"
+
+    # ── Datei ─────────────────────────────────────────────────────────────────
 
     def _choose_file(self):
         path = filedialog.askopenfilename(
-            parent=self, title="TXT-Datei mit DatapackageIDs wählen",
+            parent=self, title=self._FILE_TITLE,
             filetypes=[("Textdateien", "*.txt"), ("Alle Dateien", "*.*")])
-        if not path:
+        if path:
+            self._load_file(path)
+
+    def _load_file(self, path: str):
+        raise NotImplementedError
+
+    def _start(self):
+        raise NotImplementedError
+
+    # ── Schliessen / Stopp ────────────────────────────────────────────────────
+
+    def _on_close_btn(self):
+        if not self._running:
+            self._on_close()
             return
+        self._stop.set()
+        self._close_btn.configure(text="Stoppe …", state="disabled")
+        self._term("\nStopp angefordert – laufende Requests werden noch abgeschlossen.", "hint")
+
+    def _on_close(self):
+        if self._running:
+            messagebox.showwarning(
+                "Vorgang läuft",
+                "Bitte zuerst «Stopp» drücken und das Ende abwarten.", parent=self)
+            return
+        self.grab_release()
+        self.destroy()
+
+
+class GdwhIdListDialog(_ListDeleteDialog):
+    """Pop-up «delete via DatapackageID-List»: löscht Imports eines GDS anhand
+    einer TXT-Datei mit DataPackage-IDs (eine pro Zeile), wie «DELETE imports»
+    in Swagger. Das Terminal zeigt pro ID den Code und den Response body.
+
+    Die IDs laufen nacheinander in einem Worker-Thread; ein Fehler stoppt den
+    Rest nicht. Danach bleiben nur die nicht gelöschten IDs geladen, damit ein
+    neuer Versuch nichts doppelt sendet."""
+
+    _TITLE      = "GDWH  –  delete via DatapackageID-List"
+    _ENVS       = GDWH_ENVIRONMENTS
+    _DEL_LABEL  = "IDs löschen …"
+    _FILE_TITLE = "TXT-Datei mit DatapackageIDs wählen"
+    _FILE_HINT  = "eine ID pro Zeile, alle aus demselben GDS"
+    _TERM_INTRO = ("Pro DatapackageID:  DELETE …/api/geodatasets/{gdsKey}/data/imports/"
+                   "{datapackageId}\nCode und Response body erscheinen hier – wie in Swagger.")
+
+    def __init__(self, app: "KryDeleteApp"):
+        self._ids: List[str] = []
+        super().__init__(app)
+
+    def _build_inputs(self, body: ttk.Frame, row: int) -> int:
+        # GDS
+        ttk.Label(body, text="GDS:").grid(row=row, **self._LBL_GRID)
+        gds_row = ttk.Frame(body)
+        gds_row.grid(row=row, column=1, sticky="w")
+        self._gds_var = tk.StringVar()
+        self._gds_cb  = ttk.Combobox(gds_row, textvariable=self._gds_var, width=18,
+                                     values=GDWH_DELETE_GDS_KEYS, state="readonly")
+        self._gds_cb.pack(side="left")
+        self._gds_cb.bind("<<ComboboxSelected>>", lambda _: self._update_state())
+        ttk.Label(gds_row, style="Hint.TLabel",
+                  text="SB_DSM_PUNKTWOLKE löscht nur das Team GDWH (ReleaseKey)"
+                  ).pack(side="left", padx=(12, 0))
+
+        # DatapackageID-Liste
+        row = self._build_file_row(body, row + 1, "DatapackageIDs:")
+
+        # E-Mail
+        ttk.Label(body, text="E-Mail:").grid(row=row, **self._LBL_GRID)
+        mail_row = ttk.Frame(body)
+        mail_row.grid(row=row, column=1, sticky="w")
+        self._email_var   = tk.StringVar()
+        self._email_entry = ttk.Entry(mail_row, textvariable=self._email_var, width=40)
+        self._email_entry.pack(side="left")
+        ttk.Label(mail_row, text="optional  –  Benachrichtigung vom GDWH",
+                  style="Dim.TLabel").pack(side="left", padx=(12, 0))
+        self._email_var.trace_add("write", lambda *_: self._update_state())
+        return row + 1
+
+    # ── Zustand ───────────────────────────────────────────────────────────────
+
+    def _update_state(self):
+        if self._running:
+            return
+        email = self._email_var.get().strip()
+        if not self._gds_var.get():
+            ready, msg = False, "GDS wählen"
+        elif not self._ids:
+            ready, msg = False, "TXT-Datei mit DatapackageIDs wählen"
+        elif email and not is_plausible_email(email):
+            ready, msg = False, "E-Mail-Adresse prüfen"
+        else:
+            ready, msg = True, (f"Bereit: {len(self._ids)} DataPackage(s)  ·  "
+                                f"{self._gds_var.get()}  ·  {self._env_var.get()}")
+        self._set_del_btn(ready)
+        self._status_lbl.configure(text=msg, style="TLabel" if ready else "Dim.TLabel")
+
+    def _lock(self, locked: bool):
+        super()._lock(locked)
+        self._gds_cb.configure(state="disabled" if locked else "readonly")
+        self._email_entry.configure(state="disabled" if locked else "normal")
+
+    # ── ID-Liste laden ────────────────────────────────────────────────────────
+
+    def _load_file(self, path: str):
         try:
             ids, dups, invalid = read_datapackage_id_file(path)
         except (OSError, UnicodeError) as exc:
@@ -658,24 +825,379 @@ class GdwhIdListDialog(tk.Toplevel):
             short += f", {not_sent} nicht gesendet"
         self._status_lbl.configure(text=short, style="TLabel")
 
-    # ── Schliessen / Stopp ────────────────────────────────────────────────────
 
-    def _on_close_btn(self):
-        if not self._running:
-            self._on_close()
-            return
-        self._stop.set()
-        self._close_btn.configure(text="Stoppe …", state="disabled")
-        self._term("\nStopp angefordert – der laufende Request wird noch abgeschlossen.", "hint")
+class StacHrefListDialog(_ListDeleteDialog):
+    """Pop-up «STAC Assets per TXT-Liste löschen»: löscht Assets anhand einer
+    TXT-Datei mit Asset-HREFs (eine pro Zeile).
 
-    def _on_close(self):
+    Ablauf: Nach der Dateiwahl wird jede HREF lokal zerlegt (Host = gewählte
+    Umgebung, Collection, Item, Asset) und danach automatisch gegen STAC
+    geprüft: Item abrufen, Asset mit identischer HREF vorhanden. Nur geprüfte
+    Assets werden gelöscht. Enthält die Liste alle Assets eines Items, wird
+    das leere Item mitgelöscht – wie im Monitor-Fenster. Danach bleiben nur
+    die nicht gelöschten HREFs geladen."""
+
+    _TITLE      = "STAC  –  Assets per TXT-Liste löschen"
+    _ENVS       = ENVIRONMENTS
+    _DEL_LABEL  = "Assets löschen …"
+    _FILE_TITLE = "TXT-Datei mit Asset-HREFs wählen"
+    _FILE_HINT  = "eine Asset-HREF pro Zeile"
+    _TERM_INTRO = (
+        f"Pro Asset:  DELETE …/collections/{COLLECTION_ID}/items/{{item}}/assets/{{asset}}\n"
+        "Vorher wird jede HREF gegen STAC geprüft (Item und Asset vorhanden, HREF identisch).\n"
+        "Enthält die Liste alle Assets eines Items, wird das leere Item mitgelöscht.")
+
+    _VERIFY_WORKERS = 6     # parallele Item-Abrufe, wie «Assets prüfen» im Monitor
+    _MAX_INVALID_SHOWN = 20
+
+    def __init__(self, app: "KryDeleteApp"):
+        self._path: Optional[str] = None
+        self._text = ""                                       # Listeninhalt
+        self._entries: List[HrefEntry] = []                   # gültig für die Umgebung
+        self._ready: Dict[str, List[Tuple[str, str]]] = {}    # geprüft: Item → [(href, key)]
+        self._item_totals: Dict[str, int] = {}                # Item → Anzahl Assets in STAC
+        self._auth: Optional[Tuple[str, str]] = None
+        super().__init__(app)
+
+    def _build_inputs(self, body: ttk.Frame, row: int) -> int:
+        ttk.Label(body, text="Credentials:").grid(row=row, **self._LBL_GRID)
+        self._cred_lbl = ttk.Label(body, text="", style="Dim.TLabel")
+        self._cred_lbl.grid(row=row, column=1, sticky="w")
+        return self._build_file_row(body, row + 1, "Asset-HREFs:")
+
+    # ── Zustand ───────────────────────────────────────────────────────────────
+
+    def _on_env_change(self):
+        """Neue Umgebung: Credentials laden, Liste neu zerlegen (der Host muss
+        zur Umgebung passen) und neu gegen STAC prüfen – eine Prüfung der
+        vorherigen Umgebung gilt nicht mehr."""
+        env = self._env_var.get()
+        try:
+            user, password = load_stac_credentials(env)
+            self._auth = (user, password)
+            self._cred_lbl.configure(text=f"Benutzer {user}  (secrets/stac_credentials.json)",
+                                     style="Dim.TLabel")
+        except Exception as exc:
+            self._auth = None
+            self._cred_lbl.configure(text=f"nicht ladbar – {exc}", style="Hint.TLabel")
+        self._ready, self._item_totals = {}, {}
+        if self._path:
+            self._parse(list_all=False)
+        super()._on_env_change()
+        if self._entries:
+            self._start_verify()
+
+    def _update_state(self):
         if self._running:
-            messagebox.showwarning(
-                "Löschung läuft",
-                "Bitte zuerst «Stopp» drücken und das Ende abwarten.", parent=self)
             return
-        self.grab_release()
-        self.destroy()
+        env = self._env_var.get()
+        if not self._path:
+            ready, msg = False, "TXT-Datei mit Asset-HREFs wählen"
+        elif not self._entries:
+            ready, msg = False, f"keine gültige HREF für {env}"
+        elif not self._ready:
+            ready, msg = False, "keine löschbare HREF  –  siehe Terminal"
+        elif self._auth is None:
+            ready, msg = False, f"Credentials für {env} fehlen"
+        else:
+            n = sum(len(a) for a in self._ready.values())
+            ready, msg = True, f"Bereit: {n} Asset(s) in {len(self._ready)} Item(s)  ·  {env}"
+        self._set_del_btn(ready)
+        self._status_lbl.configure(text=msg, style="TLabel" if ready else "Dim.TLabel")
+
+    # ── Liste laden und prüfen ────────────────────────────────────────────────
+
+    def _load_file(self, path: str):
+        try:
+            text = read_list_text(path)
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror("Datei nicht lesbar", f"{path}\n\n{exc}", parent=self)
+            return
+        self._path, self._text = path, text
+        self._path_lbl.configure(text=Path(path).name, style="TLabel")
+        self._ready, self._item_totals = {}, {}
+        self._parse(list_all=True)
+        self._update_state()
+        if self._entries:
+            self._start_verify()
+
+    def _parse(self, list_all: bool):
+        """Zerlegt die Liste für die gewählte Umgebung und zeigt das Ergebnis
+        im Terminal (list_all: zusätzlich alle gültigen HREFs auflisten)."""
+        env = self._env_var.get()
+        entries, dups, invalid = parse_asset_hrefs(self._text, env)
+        self._entries = entries
+        n_items = len({iid for _, iid, _ in entries})
+        ignored = []
+        if dups:
+            ignored.append(f"{len(dups)} doppelt")
+        if invalid:
+            ignored.append(f"{len(invalid)} ungültig")
+        info = f"{len(entries)} HREF(s) in {n_items} Item(s) für {env}"
+        if ignored:
+            info += f"  –  ignoriert: {', '.join(ignored)}"
+        self._info_lbl.configure(text=info, style="Hint.TLabel" if ignored or not entries
+                                 else "Dim.TLabel")
+
+        self._term(f"\n── HREF-Liste ({env}): {self._path}", "head")
+        if list_all and entries:
+            self._term("\n".join(f"  {i:>4}  {iid}/{ak}"
+                                 for i, (_, iid, ak) in enumerate(entries, 1)))
+        if not entries:
+            self._term("  keine gültige Asset-HREF für diese Umgebung", "err")
+        for line_no, raw, reason in invalid[:self._MAX_INVALID_SHOWN]:
+            self._term(f"  Zeile {line_no}: {reason}  –  ignoriert: {raw[:100]}", "err")
+        if len(invalid) > self._MAX_INVALID_SHOWN:
+            self._term(f"  … und {len(invalid) - self._MAX_INVALID_SHOWN} weitere ungültige "
+                       "Zeile(n)", "err")
+        if not entries and any("gehört zu" in reason for _, _, reason in invalid):
+            self._term("  → Die HREFs gehören zu einer anderen Umgebung: oben die passende "
+                       "Umgebung wählen.", "hint")
+        for href in dups:
+            self._term(f"  doppelt, ignoriert: {href}", "dim")
+        self._app._file_logger.info(f"[STAC HREF] Liste {self._path}: {info}")
+
+    def _start_verify(self):
+        by_item: Dict[str, List[Tuple[str, str]]] = {}
+        for href, iid, ak in self._entries:
+            by_item.setdefault(iid, []).append((href, ak))
+        self._running = True
+        self._stop.clear()
+        self._lock(True)
+        self._progress.configure(maximum=len(by_item), value=0)
+        self._status_lbl.configure(text=f"Prüfe {len(by_item)} Item(s) gegen STAC …",
+                                   style="TLabel")
+        threading.Thread(target=self._verify_worker,
+                         args=(self._env_var.get(), self._auth, by_item),
+                         daemon=True).start()
+
+    def _verify_worker(self, env: str, auth: Optional[Tuple[str, str]],
+                       by_item: Dict[str, List[Tuple[str, str]]]):
+        """Ruft jedes betroffene Item ab (nur lesend) und gleicht die HREFs ab."""
+        base = ENVIRONMENTS[env]
+        n_hrefs = sum(len(a) for a in by_item.values())
+        self._term(f"\n── Prüfung gegen STAC ({env}): {n_hrefs} HREF(s) in "
+                   f"{len(by_item)} Item(s) …", "head")
+
+        def fetch(iid: str) -> Tuple[Optional[Dict], str]:
+            if self._stop.is_set():
+                return None, "nicht geprüft (Stopp)"
+            try:
+                return get_item_direct(base, auth, iid), ""
+            except Exception as exc:
+                return None, f"Item nicht abrufbar: {exc}"
+
+        ready:    Dict[str, List[Tuple[str, str]]] = {}
+        totals:   Dict[str, int] = {}
+        problems: List[Tuple[str, str, str]] = []
+        stopped = False
+        try:
+            results: Dict[str, Tuple[Optional[Dict], str]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self._VERIFY_WORKERS) as pool:
+                futures = {pool.submit(fetch, iid): iid for iid in by_item}
+                for n, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                    results[futures[fut]] = fut.result()
+                    self._ui(lambda n=n: self._progress.configure(value=n))
+            stopped = self._stop.is_set()
+            for iid, assets in by_item.items():
+                item, error = results[iid]
+                if error:
+                    problems.extend((iid, ak, error) for _, ak in assets)
+                    continue
+                if item is not None:
+                    totals[iid] = len(item.get("assets", {}))
+                for href, ak in assets:
+                    reason = asset_href_problem(item, href, ak)
+                    if reason:
+                        problems.append((iid, ak, reason))
+                    else:
+                        ready.setdefault(iid, []).append((href, ak))
+        except Exception as exc:
+            # Unerwarteter Fehler: lieber nichts zum Löschen freigeben
+            ready, stopped = {}, True
+            self._term(f"\nPrüfung abgebrochen: {exc}", "err")
+            self._app._file_logger.exception("[STAC HREF] Prüfung abgebrochen")
+        finally:
+            self._ui(lambda: self._verify_done(env, ready, totals, problems, stopped))
+
+    def _verify_done(self, env: str, ready: Dict[str, List[Tuple[str, str]]],
+                     totals: Dict[str, int], problems: List[Tuple[str, str, str]],
+                     stopped: bool):
+        self._running = False
+        if stopped:
+            ready = {}
+            self._term("Prüfung nicht vollständig – nichts zum Löschen freigegeben. "
+                       "Zum Fortfahren die TXT-Datei erneut wählen.", "hint")
+        else:
+            for iid, ak, reason in problems:
+                self._term(f"  ✗ {iid}/{ak}  –  {reason}", "err")
+            emptied = [iid for iid, a in ready.items() if len(a) == totals.get(iid)]
+            for iid in emptied:
+                self._term(f"  Item {iid}: alle {totals[iid]} Asset(s) in der Liste → "
+                           "wird nach der Löschung mitgelöscht", "hint")
+            n_ok = sum(len(a) for a in ready.values())
+            summary = f"Prüfung: {n_ok} Asset(s) in {len(ready)} Item(s) löschbar"
+            if emptied:
+                summary += f", davon {len(emptied)} Item(s) danach leer → mitgelöscht"
+            if problems:
+                summary += f"  ·  {len(problems)} HREF(s) nicht löschbar (siehe oben)"
+            self._term(summary, "hint" if problems else "ok")
+            self._app._file_logger.info(f"[STAC HREF] {env}: {summary}")
+        self._ready, self._item_totals = ready, totals
+        self._lock(False)
+        self._update_state()
+
+    # ── Löschen ───────────────────────────────────────────────────────────────
+
+    def _start(self):
+        env    = self._env_var.get()
+        ready  = {iid: list(a) for iid, a in self._ready.items()}
+        totals = dict(self._item_totals)
+        n_assets  = sum(len(a) for a in ready.values())
+        n_emptied = sum(1 for iid, a in ready.items() if len(a) == totals.get(iid))
+        dlg = ConfirmDialog(self, env, len(ready), n_assets, n_emptied, self._app._dark)
+        self.grab_set()  # Grab ging an den Bestätigungsdialog – zurückholen
+        if not dlg.result:
+            return
+        self._running = True
+        self._stop.clear()
+        self._lock(True)
+        self._progress.configure(maximum=n_assets, value=0)
+        list_name = Path(self._path).name
+        slog = self._app._make_session_logger(
+            "STAC", env, "HREF", Path(self._path).stem, datetime.now().strftime("%Y-%m-%d"))
+        threading.Thread(target=self._delete_worker,
+                         args=(env, self._auth, ready, totals, list_name, slog),
+                         daemon=True).start()
+
+    def _delete_item_if_empty(self, base: str, auth: Tuple, env: str, iid: str,
+                              slog: logging.Logger) -> bool:
+        self._term("  → Item ist leer und wird gelöscht …", "dim")
+        code, reason = 0, ""
+        try:
+            ok, code, reason = delete_item(base, auth, iid)
+        except Exception as exc:
+            ok, reason = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            self._term(f"  ✓ Item gelöscht  (HTTP {code})", "ok")
+            slog.info(f"[STAC OK]   Item {env}/{iid}  HTTP {code}")
+        else:
+            self._term(f"  ✗ Item nicht gelöscht  (HTTP {code})  –  {reason}", "err")
+            slog.warning(f"[STAC FAIL] Item {env}/{iid}  HTTP {code}  {reason}")
+        return ok
+
+    def _delete_worker(self, env: str, auth: Tuple,
+                       ready: Dict[str, List[Tuple[str, str]]], totals: Dict[str, int],
+                       list_name: str, slog: logging.Logger):
+        base     = ENVIRONMENTS[env]
+        n_assets = sum(len(a) for a in ready.values())
+        deleted:       List[Tuple[str, str]] = []
+        failed:        List[Tuple[str, str]] = []
+        items_deleted: List[str] = []
+        items_failed:  List[str] = []
+
+        def log_fn(text: str):
+            self._term(text.rstrip("\n"), "hint")
+
+        head = (f"DELETE assets  ·  {env}  ·  {n_assets} Asset(s) in {len(ready)} Item(s)  ·  "
+                f"Liste: {list_name}")
+        self._term("\n" + "═" * 78 + f"\n{head}\n{base}\n" + "═" * 78, "head")
+        slog.info(f"[STAC START] {head}")
+        self._app._file_logger.info(f"[STAC HREF] Start: {head}")
+        done = 0
+        try:
+            for iid, assets in ready.items():
+                if self._stop.is_set():
+                    break
+                total_in_item = totals.get(iid, 0)
+                self._term(f"\nItem {iid}  ({len(assets)} von {total_in_item} Assets)", "head")
+                ok_in_item = 0
+                for _, ak in assets:
+                    if self._stop.is_set():
+                        break
+                    done += 1
+                    self._ui(lambda d=done: self._status_lbl.configure(
+                        text=f"Lösche {d} / {n_assets} …", style="TLabel"))
+                    code, reason = 0, ""
+                    try:
+                        ok, code, reason = delete_asset_with_recovery(
+                            base, auth, iid, ak, slog, env, log_fn)
+                    except Exception as exc:
+                        ok, reason = False, f"{type(exc).__name__}: {exc}"
+                    if ok:
+                        ok_in_item += 1
+                        deleted.append((iid, ak))
+                        self._term(f"  ✓ {ak}  (HTTP {code})", "ok")
+                        slog.info(f"[STAC OK]   {env}/{iid}/{ak}  HTTP {code}")
+                    else:
+                        failed.append((iid, ak))
+                        self._term(f"  ✗ {ak}  (HTTP {code})  –  {reason}", "err")
+                        slog.warning(f"[STAC FAIL] {env}/{iid}/{ak}  HTTP {code}  {reason}")
+                    self._ui(lambda d=done: self._progress.configure(value=d))
+                # Alle Assets des Items gelöscht → leeres Item mitlöschen
+                if total_in_item and ok_in_item == total_in_item:
+                    (items_deleted if self._delete_item_if_empty(base, auth, env, iid, slog)
+                     else items_failed).append(iid)
+        except Exception as exc:
+            self._term(f"\nAbbruch: {exc}", "err")
+            slog.exception("Abbruch")
+            self._app._file_logger.exception("[STAC HREF] Abbruch der Listen-Löschung")
+        finally:
+            self._ui(lambda: self._finish(env, ready, totals, deleted, failed,
+                                          items_deleted, items_failed, slog))
+
+    def _finish(self, env: str, ready: Dict[str, List[Tuple[str, str]]],
+                totals: Dict[str, int], deleted: List[Tuple[str, str]],
+                failed: List[Tuple[str, str]], items_deleted: List[str],
+                items_failed: List[str], slog: logging.Logger):
+        self._running = False
+        gone = set(deleted)
+        # Nur nicht gelöschte HREFs bleiben geladen → ein neuer Versuch sendet
+        # nichts doppelt. Die Asset-Zahl je Item sinkt um die gelöschten.
+        self._entries = [e for e in self._entries if (e[1], e[2]) not in gone]
+        self._text    = "\n".join(href for href, _, _ in self._entries)
+        self._ready, self._item_totals = {}, {}
+        for iid, assets in ready.items():
+            rest = [(href, ak) for href, ak in assets if (iid, ak) not in gone]
+            if rest:
+                self._ready[iid] = rest
+                self._item_totals[iid] = totals.get(iid, 0) - (len(assets) - len(rest))
+
+        n_rest   = sum(len(a) for a in self._ready.values())
+        not_sent = sum(len(a) for a in ready.values()) - len(deleted) - len(failed)
+        parts = [f"{len(deleted)} Asset(s) gelöscht", f"{len(failed)} Fehler"]
+        if not_sent:
+            parts.append(f"{not_sent} nicht gesendet")
+        if items_deleted or items_failed:
+            parts.append(f"{len(items_deleted)} leere(s) Item(s) gelöscht")
+        summary = "Fertig: " + ", ".join(parts)
+        self._term("\n" + "─" * 78 + f"\n{summary}",
+                   "ok" if not n_rest and not items_failed else "hint")
+        if items_failed:
+            self._term("Leer, aber nicht gelöscht (im Monitor-Fenster als leeres Item "
+                       "löschen):\n" + "\n".join(f"  {iid}" for iid in items_failed), "hint")
+        if deleted:
+            self._term("Gelöschte Assets bleiben bis ca. 15 Minuten in Listen sichtbar und "
+                       "über ihre HREF downloadbar (Cache/Such-Index/CDN) – die Löschung "
+                       "selbst ist erfolgt.", "dim")
+        if n_rest:
+            self._term("Nicht gelöscht (bleiben für einen neuen Versuch geladen):", "hint")
+            self._term("\n".join(f"  {iid}/{ak}" for iid, assets in self._ready.items()
+                                 for _, ak in assets))
+        slog.info(f"[STAC END] {summary}")
+        self._app._file_logger.info(f"[STAC HREF] {env}: {summary}")
+        self._app._sync_monitor_after_list_delete(env, deleted, items_deleted)
+
+        self._info_lbl.configure(
+            text=(f"{n_rest} HREF(s) übrig  –  fehlgeschlagen oder nicht gesendet"
+                  if n_rest else "alle geprüften HREFs gelöscht"),
+            style="Hint.TLabel" if n_rest else "Dim.TLabel")
+        self._lock(False)
+        self._update_state()
+        short = f"Fertig: {len(deleted)} OK, {len(failed)} Fehler"
+        if not_sent:
+            short += f", {not_sent} nicht gesendet"
+        self._status_lbl.configure(text=short, style="TLabel")
 
 
 # ─── Haupt-GUI ────────────────────────────────────────────────────────────────
@@ -711,9 +1233,16 @@ class KryDeleteApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("STAC / GDWH Deleting-Tool  —  ch.swisstopo.spezialbefliegungen")
-        self.minsize(960, 740)
+        # Hauptfenster = Startseite (je Tab zwei Buttons); die Abläufe öffnen
+        # eigene Fenster, siehe _build_stac_window / _ListDeleteDialog
+        self.minsize(860, 520)
 
         self._dark: bool = True
+
+        # STAC-Monitor-Fenster: True während einer Löschung (Schliessen
+        # gesperrt, TXT-Listen-Button deaktiviert – siehe _set_env_controls_locked)
+        self._stac_deleting: bool = False
+        self._stac_win_placed: bool = False
 
         # STAC State
         self._auth: Optional[Tuple] = None
@@ -811,17 +1340,73 @@ class KryDeleteApp(tk.Tk):
         )
         self._theme_btn.pack(side="right", padx=12)
 
-        # Notebook mit 2 Tabs
+        # Notebook mit 2 Tabs – je zwei Buttons, die Abläufe öffnen eigene Fenster
         self._nb = ttk.Notebook(self)
         self._nb.pack(fill="both", expand=True, padx=12, pady=8)
-        self._nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         # ── Tab 1: STAC ───────────────────────────────────────────────────────
         stac_tab = ttk.Frame(self._nb)
         self._nb.add(stac_tab, text="  STAC  Items & Assets  ")
+        self._build_stac_tab(stac_tab)
 
-        outer = ttk.Frame(stac_tab)
-        outer.pack(fill="both", expand=True)
+        # ── Tab 2: GDWH ───────────────────────────────────────────────────────
+        gdwh_tab = ttk.Frame(self._nb)
+        self._nb.add(gdwh_tab, text="  GDWH  Imports  ")
+        self._build_gdwh_tab(gdwh_tab)
+
+        self._nb.select(stac_tab)
+        self._build_stac_window()
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # STAC Tab – Startseite und Monitor-Fenster
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def _build_tab_notice(self, parent, headline: str, detail: str):
+        """Hinweis oben auf einer Tab-Startseite (blau, siehe Info.TLabel).
+        wraplength: bei schmalem Fenster umbrechen statt abschneiden."""
+        info = ttk.Frame(parent)
+        info.pack(side="top", pady=(28, 0))
+        ttk.Label(info, style="Info.TLabel", font=("Segoe UI", 11, "bold"),
+                  text=headline, wraplength=800, justify="center").pack()
+        ttk.Label(info, style="Info.TLabel", font=("Segoe UI", 10),
+                  text=detail, wraplength=800, justify="center").pack(pady=(4, 0))
+
+    def _build_stac_tab(self, parent):
+        # Hinweis oben: STAC-Löschung zieht eine GDWH-Löschung nach sich
+        self._build_tab_notice(
+            parent,
+            "⚠  Wird ein Asset aus STAC gelöscht, muss auch das Datenpaket im GDWH "
+            "gelöscht werden.",
+            "Zugehörige DatapackageID prüfen und den Import im Tab «GDWH Imports» löschen.")
+
+        box = ttk.Frame(parent)
+        box.place(relx=0.5, rely=0.4, anchor="center")
+        ttk.Button(
+            box, text="STAC Assets via Monitor wählen und löschen …",
+            style="AmberBold.TButton", padding=(24, 12), cursor="hand2",
+            command=self._open_stac_window,
+        ).pack(fill="x")
+        self._href_btn = ttk.Button(
+            box, text="STAC Assets per TXT-Liste löschen …",
+            style="AmberBold.TButton", padding=(24, 12), cursor="hand2",
+            command=lambda: StacHrefListDialog(self),
+        )
+        self._href_btn.pack(fill="x", pady=(14, 0))
+
+    def _build_stac_window(self):
+        """Fenster «STAC Assets via Monitor wählen und löschen» (Schritte 1–4).
+        Wird einmal versteckt aufgebaut; Schliessen blendet es nur aus, damit
+        ITEM-Liste, Auswahl und Log beim erneuten Öffnen erhalten bleiben."""
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title(f"STAC  –  Assets via Monitor wählen und löschen  —  {COLLECTION_ID}")
+        win.minsize(960, 740)
+        win.transient(self)
+        win.protocol("WM_DELETE_WINDOW", self._close_stac_window)
+        self._stac_win = win
+
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True, padx=12, pady=8)
 
         self._canvas = tk.Canvas(outer, highlightthickness=0)
         vsb = ttk.Scrollbar(outer, orient="vertical", command=self._canvas.yview)
@@ -836,6 +1421,8 @@ class KryDeleteApp(tk.Tk):
                           scrollregion=self._canvas.bbox("all")))
         self._canvas.bind("<Configure>",
                           lambda e: self._canvas.itemconfig(win_id, width=e.width))
+        # Mausrad scrollt global den Monitor; der Baum (Enter/Leave, siehe
+        # _build_step3) und die Terminals der Listen-Pop-ups binden eigene
         self._canvas.bind_all("<MouseWheel>",
                               lambda e: self._canvas.yview_scroll(
                                   -1 * (e.delta // 120), "units"))
@@ -846,26 +1433,39 @@ class KryDeleteApp(tk.Tk):
         self._build_step3(self._sf)
         self._build_step4(self._sf)
 
-        # ── Tab 2: GDWH ───────────────────────────────────────────────────────
-        gdwh_tab = ttk.Frame(self._nb)
-        self._nb.add(gdwh_tab, text="  GDWH  Imports  ")
-        self._build_gdwh_tab(gdwh_tab)
+    def _open_stac_window(self):
+        win = self._stac_win
+        if not self._stac_win_placed:
+            # Beim ersten Öffnen leicht versetzt über das Hauptfenster legen,
+            # aber vollständig auf dem Bildschirm
+            x = min(self.winfo_rootx() + 30, max(0, self.winfo_screenwidth() - 1000))
+            y = min(self.winfo_rooty() + 30, max(0, self.winfo_screenheight() - 820))
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self._stac_win_placed = True
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+        _set_titlebar_dark(win, self._dark)
 
-        self._nb.select(stac_tab)
+    def _close_stac_window(self):
+        if self._stac_deleting:
+            messagebox.showwarning(
+                "Löschung läuft",
+                "Bitte das Ende der Löschung abwarten – danach lässt sich das "
+                "Fenster schliessen.", parent=self._stac_win)
+            return
+        self._stac_win.withdraw()
 
-    def _on_tab_changed(self, _):
-        """Mausrad-Scrollziel je nach aktivem Tab umschalten."""
-        tab_text = self._nb.tab(self._nb.select(), "text")
-        if "STAC" in tab_text:
-            self._canvas.bind_all(
-                "<MouseWheel>",
-                lambda e: self._canvas.yview_scroll(-1 * (e.delta // 120), "units"))
-        else:
-            # GDWH-Tab hat keinen scrollbaren Inhalt
-            self.unbind_all("<MouseWheel>")
+    def _sync_monitor_after_list_delete(self, env: str, deleted: List[Tuple[str, str]],
+                                        items_deleted: List[str]):
+        """Per TXT-Liste gelöschte Assets/Items auch aus einer im Monitor-Fenster
+        geladenen ITEM-Liste derselben Umgebung entfernen – sonst stünden sie
+        dort weiter zur Auswahl."""
+        if env == self._env_var.get() and self._items_preview and (deleted or items_deleted):
+            self._remove_deleted_assets(deleted, items_deleted)
 
     # ═══════════════════════════════════════════════════════════════════════════
-    # STAC Tab – Schritte 1–4
+    # STAC Monitor-Fenster – Schritte 1–4
     # ═══════════════════════════════════════════════════════════════════════════
 
     def _build_step1(self, parent):
@@ -1130,16 +1730,10 @@ class KryDeleteApp(tk.Tk):
 
     def _build_gdwh_tab(self, parent):
         # Hinweis oben: SB_DSM_PUNKTWOLKE löscht nur das Team GDWH (ReleaseKey)
-        info = ttk.Frame(parent)
-        info.pack(side="top", pady=(28, 0))
-        ttk.Label(
-            info, style="Hint.TLabel", font=("Segoe UI", 11, "bold"),
-            text="⚠  Datenpakete des GDS «SB_DSM_PUNKTWOLKE» löscht ausschliesslich das Team GDWH.",
-        ).pack()
-        ttk.Label(
-            info, style="Hint.TLabel", font=("Segoe UI", 10),
-            text="Zum Löschen die betroffenen DatapackageIDs per E-Mail an den GDWH-Support senden.",
-        ).pack(pady=(4, 0))
+        self._build_tab_notice(
+            parent,
+            "⚠  Datenpakete des GDS «SB_DSM_PUNKTWOLKE» löscht ausschliesslich das Team GDWH.",
+            "Zum Löschen die betroffenen DatapackageIDs per E-Mail an den GDWH-Support senden.")
 
         box = ttk.Frame(parent)
         box.place(relx=0.5, rely=0.4, anchor="center")
@@ -1212,6 +1806,8 @@ class KryDeleteApp(tk.Tk):
         s.configure("TLabel",     background=T["panel"], foreground=T["fg"])
         s.configure("Dim.TLabel", background=T["panel"], foreground=T["fg_dim"])
         s.configure("Hint.TLabel", background=T["panel"], foreground=T["hint"])
+        # Blaue Hinweise oben auf den Tab-Startseiten (_build_tab_notice)
+        s.configure("Info.TLabel", background=T["panel"], foreground=T["accent"])
         s.configure("TButton",
             background=T["btn"], foreground=T["fg"],
             bordercolor=T["sep"], relief="flat",
@@ -1342,6 +1938,7 @@ class KryDeleteApp(tk.Tk):
         )
 
         self.configure(bg=T["root"])
+        self._stac_win.configure(bg=T["root"])
         self._canvas.configure(bg=T["panel"], highlightbackground=T["sep"])
         self._hdr.configure(bg=T["hdr_bg"])
         self._hdr_lbl.configure(bg=T["hdr_bg"], fg=T["hdr_fg"])
@@ -1385,6 +1982,10 @@ class KryDeleteApp(tk.Tk):
 
     def _set_titlebar_dark(self, dark: bool):
         _set_titlebar_dark(self, dark)
+        # Verstecktes Monitor-Fenster erst beim Öffnen (_open_stac_window) –
+        # _set_titlebar_dark fragt sonst bis zum Einblenden alle 50 ms nach
+        if self._stac_win.winfo_viewable():
+            _set_titlebar_dark(self._stac_win, dark)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # STAC – Event Handler
@@ -1443,12 +2044,7 @@ class KryDeleteApp(tk.Tk):
     def _load_credentials(self):
         env = self._env_var.get()
         try:
-            cfg_path = Path(__file__).parent / "secrets" / "stac_credentials.json"
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg = json.load(f)
-            env_cfg  = cfg[env]
-            username = env_cfg["username"]
-            password = env_cfg["password"]
+            username, password = load_stac_credentials(env)
             self._auth     = (username, password)
             self._base_url = ENVIRONMENTS[env]
             self._cred_btn.configure(text=self._CRED_LOADED_BTN_LABEL, style="Green.TButton")
@@ -1457,7 +2053,7 @@ class KryDeleteApp(tk.Tk):
         except Exception as exc:
             self._cred_btn.configure(text=self._CRED_BTN_LABEL, style="Amber.TButton")
             self._log_write(f"[STAC Credentials] FEHLER ({env}): {exc}\n")
-            messagebox.showerror("Credentials-Fehler", str(exc))
+            messagebox.showerror("Credentials-Fehler", str(exc), parent=self._stac_win)
 
     def _load(self):
         self._load_btn.configure(style="TButton")
@@ -1505,7 +2101,8 @@ class KryDeleteApp(tk.Tk):
             self.after(0, self._apply_filters)
         except Exception as exc:
             self._log_write(f"[FEHLER] {exc}\n")
-            self.after(0, lambda msg=str(exc): messagebox.showerror("Fehler", msg))
+            self.after(0, lambda msg=str(exc): messagebox.showerror(
+                "Fehler", msg, parent=self._stac_win))
         finally:
             self.after(0, lambda: self._set_busy(False))
 
@@ -2089,7 +2686,8 @@ class KryDeleteApp(tk.Tk):
                 selected_items.setdefault(d["item_id"], []).append(d["asset_key"])
         empty_items_to_delete = [iid for iid, v in self._checked_items.items() if v]
         if not selected_items and not empty_items_to_delete:
-            messagebox.showwarning("Nichts ausgewählt", "Keine Assets oder Items ausgewählt.")
+            messagebox.showwarning("Nichts ausgewählt", "Keine Assets oder Items ausgewählt.",
+                                   parent=self._stac_win)
             return
         total_assets = sum(len(v) for v in selected_items.values())
         items_fully_deleted = sum(
@@ -2097,7 +2695,7 @@ class KryDeleteApp(tk.Tk):
             if len(asset_keys) == len(self._items_asset_hrefs.get(iid, {}))
         ) + len(empty_items_to_delete)
         total_items_affected = len(selected_items) + len(empty_items_to_delete)
-        dlg = ConfirmDialog(self, self._env_var.get(), total_items_affected,
+        dlg = ConfirmDialog(self._stac_win, self._env_var.get(), total_items_affected,
                             total_assets, items_fully_deleted, self._dark)
         if not dlg.result:
             self._log_write("[Abbruch] Löschung durch Benutzer abgebrochen.\n")
@@ -2120,53 +2718,6 @@ class KryDeleteApp(tk.Tk):
         threading.Thread(target=self._delete_worker,
                          args=(selected_items, empty_items_to_delete, base_url, auth),
                          daemon=True).start()
-
-    def _recover_stuck_upload(self, base_url: str, auth: Tuple, iid: str, ak: str,
-                               session_logger: logging.Logger, env: str) -> Tuple[bool, int, str]:
-        """Rettet einen an 'has still an upload in progress' gescheiterten
-        Asset-Löschversuch: listet offene Multipart-Uploads des Assets (STAC
-        Upload-Extension), bricht sie ab und versucht die Löschung danach
-        einmal erneut. Gibt das Ergebnis des finalen Löschversuchs zurück
-        (unverändert wie ein normaler delete_asset()-Aufruf)."""
-        self._log_write(f"    [Upload] offener Upload erkannt – prüfe Uploads für {ak} …\n")
-        list_ok, list_code, uploads = list_asset_uploads(base_url, auth, iid, ak)
-        if not list_ok:
-            self._log_write(
-                f"    [Upload] Liste nicht abrufbar (HTTP {list_code}): {uploads}\n")
-            session_logger.warning(
-                f"[STAC UPLOAD-LIST FAIL] {env}/{iid}/{ak}  HTTP {list_code}  {uploads}")
-            return False, list_code, f"Upload-Liste nicht abrufbar: {uploads}"
-        if not uploads:
-            self._log_write(f"    [Upload] keine offenen Uploads gefunden (Status in-progress).\n")
-            return False, 0, "kein offener Upload gefunden (Ursache unklar)"
-
-        aborted_any = False
-        for up in uploads:
-            upload_id = up.get("upload_id") if isinstance(up, dict) else None
-            status    = up.get("status", "?") if isinstance(up, dict) else "?"
-            if not upload_id:
-                self._log_write(f"    [Upload] unerwartetes Format: {up}\n")
-                continue
-            self._log_write(f"    [Upload {upload_id}] Status={status} → breche ab …\n")
-            ab_ok, ab_code, ab_reason = abort_asset_upload(base_url, auth, iid, ak, upload_id)
-            if ab_ok:
-                aborted_any = True
-                self._log_write(f"    [Upload {upload_id}] abgebrochen (HTTP {ab_code}).\n")
-                session_logger.info(
-                    f"[STAC UPLOAD ABORT OK] {env}/{iid}/{ak}/{upload_id}  HTTP {ab_code}")
-            else:
-                self._log_write(
-                    f"    [Upload {upload_id}] Abbruch fehlgeschlagen "
-                    f"(HTTP {ab_code}): {ab_reason}\n")
-                session_logger.warning(
-                    f"[STAC UPLOAD ABORT FAIL] {env}/{iid}/{ak}/{upload_id}"
-                    f"  HTTP {ab_code}  {ab_reason}")
-
-        if not aborted_any:
-            return False, 0, "Upload(s) gefunden, Abbruch aber fehlgeschlagen"
-
-        self._log_write(f"    [Retry] Lösche {ak} erneut …\n")
-        return delete_asset(base_url, auth, iid, ak)
 
     def _delete_worker(self, selected_items: Dict[str, List[str]],
                         empty_items_to_delete: List[str],
@@ -2230,12 +2781,8 @@ class KryDeleteApp(tk.Tk):
             for ak in asset_keys:
                 http_code, reason = 0, ""
                 try:
-                    success, http_code, reason = delete_asset(
-                        base_url, auth, iid, ak)
-                    if not success and reason and "upload" in reason.lower() \
-                            and "progress" in reason.lower():
-                        success, http_code, reason = self._recover_stuck_upload(
-                            base_url, auth, iid, ak, session_logger, env)
+                    success, http_code, reason = delete_asset_with_recovery(
+                        base_url, auth, iid, ak, session_logger, env, self._log_write)
                 except Exception as exc:
                     success = False
                     self._log_write(f"  [FEHLER] {ak}: {exc}\n")
@@ -2368,6 +2915,7 @@ class KryDeleteApp(tk.Tk):
             f"Assets fehlgeschlagen: {len(fail_list)}"
             f"{item_summary}"
             f"{popup_hint}",
+            parent=self._stac_win,
         ))
 
     def _remove_deleted_assets(self, ok_pairs: List[Tuple[str, str]],
@@ -2441,6 +2989,10 @@ class KryDeleteApp(tk.Tk):
         for rb in self._env_radios:
             rb.config(state=state)
         self._cred_btn.config(state=state)
+        # Gleichzeitig keine Löschung per TXT-Liste starten und das Monitor-
+        # Fenster nicht schliessen (siehe _close_stac_window)
+        self._href_btn.config(state=state)
+        self._stac_deleting = locked
 
     def _set_busy(self, busy: bool):
         state = "disabled" if busy else ("normal" if self._auth else "disabled")

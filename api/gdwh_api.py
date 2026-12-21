@@ -20,6 +20,7 @@ from typing import List, Tuple, Union
 
 import requests
 
+from .listfile import clean_list_line, read_list_text
 from .stac_api import STAC_SSL_VERIFY
 
 GDWH_ENVIRONMENTS = {
@@ -64,7 +65,7 @@ def parse_datapackage_ids(text: str) -> Tuple[List[str], List[str], List[Tuple[i
     invalid: List[Tuple[int, str]] = []
     seen = set()
     for line_no, line in enumerate(text.splitlines(), start=1):
-        value = line.strip().strip("\"',;").strip()
+        value = clean_list_line(line)
         if not value:
             continue
         if not is_datapackage_id(value):
@@ -79,15 +80,9 @@ def parse_datapackage_ids(text: str) -> Tuple[List[str], List[str], List[Tuple[i
 
 
 def read_datapackage_id_file(path: Union[str, Path]) -> Tuple[List[str], List[str], List[Tuple[int, str]]]:
-    """Liest eine TXT-Datei mit DataPackage-IDs (siehe parse_datapackage_ids).
-    Erkennt UTF-8 (mit/ohne BOM) und UTF-16 mit BOM – Letzteres schreibt
-    Windows PowerShell 5.1 bei "> datei.txt" bzw. Out-File."""
-    raw = Path(path).read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16")
-    else:
-        text = raw.decode("utf-8-sig", errors="replace")
-    return parse_datapackage_ids(text)
+    """Liest eine TXT-Datei mit DataPackage-IDs (siehe parse_datapackage_ids);
+    Kodierung siehe listfile.read_list_text."""
+    return parse_datapackage_ids(read_list_text(path))
 
 
 def gdwh_delete_url(env: str, gds_key: str, datapackage_id: str) -> str:
