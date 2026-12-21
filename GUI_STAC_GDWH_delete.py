@@ -7,9 +7,12 @@ Tab 1 – STAC Items & Assets:
   Format: {"INT": {"username": "...", "password": "..."}, "PROD": {...}}
 
 Tab 2 – GDWH Imports:
-  Öffnet die offizielle Swagger-Oberfläche der GDWH-API (PROD) im Browser,
-  über die GDWH-Imports manuell gelöscht werden. Vorher erscheint ein
-  Pflicht-Hinweis, welche GDS selbst gelöscht werden dürfen.
+  - Öffnet die offizielle Swagger-Oberfläche der GDWH-API (PROD) im Browser,
+    über die GDWH-Imports manuell gelöscht werden. Vorher erscheint ein
+    Pflicht-Hinweis, welche GDS selbst gelöscht werden dürfen.
+  - «delete via DatapackageID-List»: löscht Imports eines GDS (INT/PROD) anhand
+    einer TXT-Datei mit DataPackage-IDs, wie «DELETE imports» in Swagger.
+    Anmeldung: Windows SSPI (requests-negotiate-sspi).
 
 Autor: (basierend auf util_stac_delete_ram.py von David Oesch)
 Datum: 2025-12
@@ -18,17 +21,20 @@ Lizenz: MIT
 
 import re
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext, filedialog
 import ctypes
 import threading
 import concurrent.futures
 import json
 import logging
+import textwrap
 import webbrowser
 from email.utils import parsedate
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+
+import requests
 
 from api.stac_api import (
     COLLECTION_ID, ENVIRONMENTS, AUFTRAGSTYPEN, EXT_PRESETS,
@@ -37,9 +43,15 @@ from api.stac_api import (
     stac_item_year, stac_item_area, stac_item_acq_date,
     list_asset_uploads, abort_asset_upload,
 )
+from api.gdwh_api import (
+    GDWH_ENVIRONMENTS, GDWH_DELETE_GDS_KEYS,
+    read_datapackage_id_file, is_plausible_email,
+    gdwh_delete_url, gdwh_delete_import,
+    format_response_body, describe_request_error,
+)
 
-# Offizielle Swagger-Oberfläche der GDWH-API (PROD). GDWH-Imports werden dort
-# manuell gelöscht – das Tool selbst löscht im GDWH nichts mehr.
+# Offizielle Swagger-Oberfläche der GDWH-API (PROD) für die manuelle Löschung.
+# Alternativ löscht «delete via DatapackageID-List» per ID-Liste (gdwh_api).
 GDWH_SWAGGER_URL = "https://ltgdwh.adr.admin.ch/gdwh-api/v2/swagger/index.html"
 
 # Pflicht-Hinweis vor dem Öffnen der Swagger-Seite: SB_DSM_PUNKTWOLKE darf nur
@@ -49,7 +61,7 @@ _GDWH_SWAGGER_NOTICE = (
     "Diese Daten werden ausschliesslich durch das Team GDWH gelöscht – "
     "bitte die Löschung dort beantragen. Eine manuelle Löschung führt zu "
     "Konflikten mit dem ReleaseKey.\n\n"
-    "Imports der GDS «SB_DOP», «SB_DOP_16» und «SB_DSM» können problemlos "
+    "Imports der GDS «SB_DOP_DMC», «SB_DOP», «SB_DOP_16» und «SB_DSM» können problemlos "
     "manuell gelöscht werden.\n\n"
     "Swagger-Seite der GDWH-API (PROD) jetzt im Browser öffnen?"
 )
@@ -149,10 +161,27 @@ def _status_label(sc: Optional[int]) -> Tuple[str, str]:
     return "✗  err", "asset_warn"
 
 
-# ─── Bestätigungs-Dialog (STAC) ───────────────────────────────────────────────
+def _set_titlebar_dark(win: tk.Misc, dark: bool):
+    """Windows-Titelleiste eines Fensters (Tk oder Toplevel) dunkel/hell setzen."""
+    if not win.winfo_ismapped():
+        win.after(50, lambda: _set_titlebar_dark(win, dark))
+        return
+    try:
+        hwnd  = int(win.wm_frame(), 16)
+        value = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
+    except Exception:
+        pass
+
+
+# ─── Bestätigungs-Dialoge (STAC / GDWH) ───────────────────────────────────────
 
 class _BaseConfirmDialog(tk.Toplevel):
-    """Basis für den Löschbestätigungs-Dialog (STAC).
+    """Basis für die Löschbestätigungs-Dialoge (STAC und GDWH).
 
     Unterklassen liefern Titel und Info-Text über _title()/_info_text();
     Aufbau, Bestätigungs-Checkbox/-Eingabe und Zustandslogik sind identisch.
@@ -267,6 +296,386 @@ class ConfirmDialog(_BaseConfirmDialog):
                 f"{item_note}\n"
                 "Assets werden permanent gelöscht.")
 
+
+class GdwhConfirmDialog(_BaseConfirmDialog):
+    def __init__(self, parent, environment: str, gds_key: str,
+                 id_count: int, email: str, dark: bool):
+        self._gds_key  = gds_key
+        self._id_count = id_count
+        self._email    = email
+        super().__init__(parent, environment, dark)
+
+    def _title(self) -> str:
+        return "GDWH-Löschung bestätigen"
+
+    def _info_text(self, env: str) -> str:
+        return (f"Umgebung:              {env}\n"
+                f"GDS:                       {self._gds_key}\n"
+                f"DataPackages:          {self._id_count}\n"
+                f"E-Mail:                    {self._email or '(keine)'}\n\n"
+                "Alle importierten Daten dieser DataPackages werden im GDWH\n"
+                "permanent gelöscht (wie «DELETE imports» in Swagger).")
+
+
+# ─── GDWH: Löschen per DatapackageID-Liste ────────────────────────────────────
+
+# Das Terminal ist in beiden Themes dunkel (log_bg) → Farben immer aus DARK,
+# sonst wären z.B. das dunkle Grün/Rot des hellen Themes kaum lesbar.
+_TERM_TAG_COLORS = {"ok": DARK["ok"], "err": DARK["err"],
+                    "hint": DARK["hint"], "dim": DARK["fg_dim"]}
+
+
+class GdwhIdListDialog(tk.Toplevel):
+    """Pop-up «delete via DatapackageID-List»: löscht Imports eines GDS anhand
+    einer TXT-Datei mit DataPackage-IDs (eine pro Zeile), wie «DELETE imports»
+    in Swagger. Das Terminal zeigt pro ID den Code und den Response body.
+
+    Die IDs laufen nacheinander in einem Worker-Thread; ein Fehler stoppt den
+    Rest nicht. Danach bleiben nur die nicht gelöschten IDs geladen, damit ein
+    neuer Versuch nichts doppelt sendet."""
+
+    def __init__(self, app: "KryDeleteApp"):
+        super().__init__(app)
+        self._app     = app
+        self._T       = DARK if app._dark else LIGHT
+        self._ids: List[str] = []
+        self._running = False
+        self._stop    = threading.Event()
+
+        self.title("GDWH  –  delete via DatapackageID-List")
+        self.configure(bg=self._T["panel"])
+        self.minsize(860, 620)
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._build()
+        self._on_env_change()
+        _set_titlebar_dark(self, app._dark)
+        self.grab_set()
+        self.focus_set()
+
+    # ── Aufbau ────────────────────────────────────────────────────────────────
+
+    def _build(self):
+        T    = self._T
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(5, weight=1)
+        lbl_grid = dict(column=0, sticky="w", padx=(0, 12), pady=5)
+
+        # Umgebung
+        ttk.Label(body, text="Umgebung:").grid(row=0, **lbl_grid)
+        env_row = ttk.Frame(body)
+        env_row.grid(row=0, column=1, sticky="w")
+        self._env_var = tk.StringVar(value="INT")
+        self._env_rbs = []
+        for env in GDWH_ENVIRONMENTS:
+            rb = ttk.Radiobutton(env_row, text=env, value=env, variable=self._env_var,
+                                 command=self._on_env_change)
+            rb.pack(side="left", padx=(0, 12))
+            self._env_rbs.append(rb)
+        self._env_lbl = tk.Label(env_row, bg=T["panel"])
+        self._env_lbl.pack(side="left", padx=(8, 0))
+
+        # GDS
+        ttk.Label(body, text="GDS:").grid(row=1, **lbl_grid)
+        gds_row = ttk.Frame(body)
+        gds_row.grid(row=1, column=1, sticky="w")
+        self._gds_var = tk.StringVar()
+        self._gds_cb  = ttk.Combobox(gds_row, textvariable=self._gds_var, width=18,
+                                     values=GDWH_DELETE_GDS_KEYS, state="readonly")
+        self._gds_cb.pack(side="left")
+        self._gds_cb.bind("<<ComboboxSelected>>", lambda _: self._update_state())
+        ttk.Label(gds_row, style="Hint.TLabel",
+                  text="SB_DSM_PUNKTWOLKE löscht nur das Team GDWH (ReleaseKey)"
+                  ).pack(side="left", padx=(12, 0))
+
+        # DatapackageID-Liste
+        ttk.Label(body, text="DatapackageIDs:").grid(row=2, **lbl_grid)
+        file_row = ttk.Frame(body)
+        file_row.grid(row=2, column=1, sticky="ew")
+        self._file_btn = ttk.Button(file_row, text="TXT-Datei wählen …",
+                                    command=self._choose_file)
+        self._file_btn.pack(side="left")
+        self._path_lbl = ttk.Label(
+            file_row, style="Dim.TLabel",
+            text="keine Datei gewählt  –  eine ID pro Zeile, alle aus demselben GDS")
+        self._path_lbl.pack(side="left", padx=(12, 0))
+        self._info_lbl = ttk.Label(body, text="", style="Dim.TLabel")
+        self._info_lbl.grid(row=3, column=1, sticky="w")
+
+        # E-Mail
+        ttk.Label(body, text="E-Mail:").grid(row=4, **lbl_grid)
+        mail_row = ttk.Frame(body)
+        mail_row.grid(row=4, column=1, sticky="w")
+        self._email_var   = tk.StringVar()
+        self._email_entry = ttk.Entry(mail_row, textvariable=self._email_var, width=40)
+        self._email_entry.pack(side="left")
+        ttk.Label(mail_row, text="optional  –  Benachrichtigung vom GDWH",
+                  style="Dim.TLabel").pack(side="left", padx=(12, 0))
+        self._email_var.trace_add("write", lambda *_: self._update_state())
+
+        # Terminal (Code + Response body wie in Swagger)
+        self._out = scrolledtext.ScrolledText(
+            body, height=18, state="disabled", wrap="word",
+            font=("Cascadia Mono", 9), relief="flat", borderwidth=0,
+            bg=T["log_bg"], fg=T["log_fg"], insertbackground=T["log_fg"],
+        )
+        self._out.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
+        for tag, color in _TERM_TAG_COLORS.items():
+            self._out.tag_configure(tag, foreground=color)
+        self._out.tag_configure("head", foreground=DARK["accent"],
+                                font=("Cascadia Mono", 9, "bold"))
+        self._term("Pro DatapackageID:  DELETE …/api/geodatasets/{gdsKey}/data/imports/"
+                   "{datapackageId}\nCode und Response body erscheinen hier – wie in Swagger.",
+                   "dim")
+
+        # Aktionen – Buttons zuerst packen, damit ein langer Statustext sie
+        # nicht aus dem Fenster drückt
+        btn_row = ttk.Frame(body)
+        btn_row.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self._close_btn = ttk.Button(btn_row, text="Schliessen", command=self._on_close_btn)
+        self._close_btn.pack(side="right", padx=(8, 0))
+        self._del_btn = tk.Button(
+            btn_row, text="IDs löschen …", relief="flat", padx=14, pady=6,
+            font=("Segoe UI", 10, "bold"), command=self._start,
+        )
+        self._del_btn.pack(side="right")
+        self._progress = ttk.Progressbar(btn_row, mode="determinate", length=160)
+        self._progress.pack(side="left")
+        self._status_lbl = ttk.Label(btn_row, text="")
+        self._status_lbl.pack(side="left", padx=12)
+
+    # ── Zustand ───────────────────────────────────────────────────────────────
+
+    def _on_env_change(self):
+        env = self._env_var.get()
+        prod = env == "PROD"
+        self._env_lbl.configure(
+            text=("⚠ PRODUKTION   " if prod else "") + GDWH_ENVIRONMENTS[env],
+            fg=self._T["err"] if prod else self._T["fg_dim"],
+            font=("Segoe UI", 9, "bold" if prod else "normal"))
+        self._update_state()
+
+    def _update_state(self):
+        if self._running:
+            return
+        email = self._email_var.get().strip()
+        if not self._gds_var.get():
+            ready, msg = False, "GDS wählen"
+        elif not self._ids:
+            ready, msg = False, "TXT-Datei mit DatapackageIDs wählen"
+        elif email and not is_plausible_email(email):
+            ready, msg = False, "E-Mail-Adresse prüfen"
+        else:
+            ready, msg = True, (f"Bereit: {len(self._ids)} DataPackage(s)  ·  "
+                                f"{self._gds_var.get()}  ·  {self._env_var.get()}")
+        self._set_del_btn(ready)
+        self._status_lbl.configure(text=msg, style="TLabel" if ready else "Dim.TLabel")
+
+    def _set_del_btn(self, enabled: bool):
+        T = self._T
+        if enabled:
+            self._del_btn.configure(state="normal", bg=T["err"], fg="#ffffff",
+                                    activebackground="#b71c1c", activeforeground="#ffffff")
+        else:
+            self._del_btn.configure(state="disabled", bg=T["btn"],
+                                    disabledforeground=T["fg_dim"])
+
+    def _lock(self, locked: bool):
+        """Eingaben während der Löschung sperren; Schliessen wird zu Stopp."""
+        state = "disabled" if locked else "normal"
+        for rb in self._env_rbs:
+            rb.configure(state=state)
+        self._gds_cb.configure(state="disabled" if locked else "readonly")
+        self._file_btn.configure(state=state)
+        self._email_entry.configure(state=state)
+        self._close_btn.configure(text="Stopp" if locked else "Schliessen", state="normal")
+        if locked:
+            self._set_del_btn(False)
+
+    # ── Terminal / Thread-Hilfen ──────────────────────────────────────────────
+
+    def _ui(self, fn):
+        """fn im Tk-Hauptthread ausführen (aus dem Worker aufrufbar)."""
+        try:
+            self.after(0, fn)
+        except (tk.TclError, RuntimeError):
+            pass  # Fenster bzw. App bereits geschlossen
+
+    def _term(self, text: str, tag: Optional[str] = None):
+        def _do():
+            self._out.configure(state="normal")
+            self._out.insert("end", text + "\n", (tag,) if tag else ())
+            self._out.see("end")
+            self._out.configure(state="disabled")
+        self._ui(_do)
+
+    # ── ID-Liste laden ────────────────────────────────────────────────────────
+
+    def _choose_file(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="TXT-Datei mit DatapackageIDs wählen",
+            filetypes=[("Textdateien", "*.txt"), ("Alle Dateien", "*.*")])
+        if not path:
+            return
+        try:
+            ids, dups, invalid = read_datapackage_id_file(path)
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror("Datei nicht lesbar", f"{path}\n\n{exc}", parent=self)
+            return
+
+        self._ids = ids
+        # Nur der Dateiname – ein langer Pfad zöge das Fenster in die Breite;
+        # der volle Pfad steht im Terminal und im Log
+        self._path_lbl.configure(text=Path(path).name, style="TLabel")
+        ignored = []
+        if dups:
+            ignored.append(f"{len(dups)} doppelt")
+        if invalid:
+            ignored.append(f"{len(invalid)} ungültig")
+        info = f"{len(ids)} ID(s) geladen"
+        if ignored:
+            info += f"  –  ignoriert: {', '.join(ignored)}"
+        self._info_lbl.configure(text=info, style="Hint.TLabel" if ignored or not ids
+                                 else "Dim.TLabel")
+
+        self._term(f"\n── ID-Liste: {path}", "head")
+        if ids:
+            self._term("\n".join(f"  {i:>4}  {pid}" for i, pid in enumerate(ids, 1)))
+        else:
+            self._term("  keine gültige DatapackageID gefunden", "err")
+        for line_no, raw in invalid:
+            self._term(f"  Zeile {line_no}: keine DatapackageID (UUID), ignoriert: {raw[:80]}",
+                       "err")
+        for pid in dups:
+            self._term(f"  doppelt, ignoriert: {pid}", "dim")
+        self._app._file_logger.info(f"[GDWH] ID-Liste geladen: {path} ({info})")
+        self._update_state()
+
+    # ── Löschen ───────────────────────────────────────────────────────────────
+
+    def _start(self):
+        env, gds = self._env_var.get(), self._gds_var.get()
+        email    = self._email_var.get().strip()
+        ids      = list(self._ids)
+        dlg = GdwhConfirmDialog(self, env, gds, len(ids), email, self._app._dark)
+        self.grab_set()  # Grab ging an den Bestätigungsdialog – zurückholen
+        if not dlg.result:
+            return
+        self._running = True
+        self._stop.clear()
+        self._lock(True)
+        self._progress.configure(maximum=len(ids), value=0)
+        slog = self._app._make_session_logger(
+            "GDWH", env, "", gds, datetime.now().strftime("%Y-%m-%d"))
+        threading.Thread(target=self._worker, args=(env, gds, email, ids, slog),
+                         daemon=True).start()
+
+    def _delete_one(self, env: str, gds: str, email: str, pid: str,
+                    slog: logging.Logger) -> bool:
+        """Ein DELETE inkl. Terminal-/Log-Ausgabe. True = Statuscode 2xx."""
+        try:
+            r = gdwh_delete_import(env, gds, pid, email)
+        except (requests.RequestException, ValueError) as exc:
+            msg = (describe_request_error(exc) if isinstance(exc, requests.RequestException)
+                   else str(exc))
+            self._term(textwrap.indent(msg, "  "), "err")
+            slog.error(f"{pid}  keine Antwort  {exc}")
+            self._app._file_logger.error(f"[GDWH] {env} {gds} {pid}: {exc}")
+            return False
+        ok   = 200 <= r.status_code < 300
+        body = format_response_body(r)
+        self._term(f"  Code: {r.status_code} {r.reason or ''}".rstrip(), "ok" if ok else "err")
+        self._term("  Response body:\n" + textwrap.indent(body, "    "))
+        log_line = f"{pid}  {r.status_code}  {' '.join(body.split())[:500]}"
+        (slog.info if ok else slog.error)(log_line)
+        (self._app._file_logger.info if ok else self._app._file_logger.error)(
+            f"[GDWH] {env} {gds} DELETE {log_line}")
+        return ok
+
+    def _worker(self, env: str, gds: str, email: str, ids: List[str],
+                slog: logging.Logger):
+        total = len(ids)
+        done_ok: List[str] = []
+        failed:  List[str] = []
+        base = GDWH_ENVIRONMENTS[env]
+        head = (f"DELETE imports  ·  {env}  ·  {gds}  ·  {total} DataPackage(s)  ·  "
+                f"E-Mail: {email or '(keine)'}")
+        self._term("\n" + "═" * 78 + f"\n{head}\n{base}\n" + "═" * 78, "head")
+        slog.info(head)
+        self._app._file_logger.info(f"[GDWH] Start: {head}")
+        try:
+            for i, pid in enumerate(ids, 1):
+                if self._stop.is_set():
+                    break
+                self._ui(lambda i=i: self._status_lbl.configure(
+                    text=f"Lösche {i} / {total} …", style="TLabel"))
+                # Basis-URL steht im Kopf; pro ID nur der Pfad (bricht sonst um)
+                path = gdwh_delete_url(env, gds, pid)[len(base) - 1:]
+                self._term(f"\n[{i}/{total}]  DELETE {path}", "head")
+                (done_ok if self._delete_one(env, gds, email, pid, slog) else failed).append(pid)
+                self._ui(lambda i=i: self._progress.configure(value=i))
+        except Exception as exc:
+            # z.B. requests-negotiate-sspi fehlt (RuntimeError) – betrifft alle IDs
+            self._term(f"\nAbbruch: {exc}", "err")
+            slog.exception("Abbruch")
+            self._app._file_logger.exception("[GDWH] Abbruch der ID-Listen-Löschung")
+        finally:
+            self._ui(lambda: self._finish(env, gds, email, ids, done_ok, failed, slog))
+
+    def _finish(self, env: str, gds: str, email: str, ids: List[str],
+                done_ok: List[str], failed: List[str], slog: logging.Logger):
+        self._running = False
+        ok_set   = set(done_ok)
+        not_sent = len(ids) - len(done_ok) - len(failed)
+        # Nur nicht gelöschte IDs bleiben geladen → ein neuer Versuch sendet nichts doppelt
+        self._ids = [pid for pid in ids if pid not in ok_set]
+
+        parts = [f"{len(done_ok)} × 2xx (Löschauftrag angenommen)", f"{len(failed)} Fehler"]
+        if not_sent:
+            parts.append(f"{not_sent} nicht gesendet")
+        summary = "Fertig: " + ", ".join(parts)
+        self._term("\n" + "─" * 78 + f"\n{summary}", "ok" if not self._ids else "hint")
+        if done_ok:
+            self._term("Die Löschung läuft im GDWH als Job weiter – "
+                       + (f"Abschluss-Mail an {email}." if email
+                          else "ohne E-Mail keine Abschluss-Benachrichtigung."), "dim")
+        if self._ids:
+            self._term("Nicht gelöscht (bleiben für einen neuen Versuch geladen):", "hint")
+            self._term("\n".join(f"  {pid}" for pid in self._ids))
+        slog.info(summary)
+        self._app._file_logger.info(f"[GDWH] {env} {gds}: {summary}")
+
+        self._info_lbl.configure(
+            text=(f"{len(self._ids)} ID(s) übrig  –  fehlgeschlagen oder nicht gesendet"
+                  if self._ids else "alle IDs gesendet"),
+            style="Hint.TLabel" if self._ids else "Dim.TLabel")
+        self._lock(False)
+        self._update_state()
+        short = f"Fertig: {len(done_ok)} OK, {len(failed)} Fehler"
+        if not_sent:
+            short += f", {not_sent} nicht gesendet"
+        self._status_lbl.configure(text=short, style="TLabel")
+
+    # ── Schliessen / Stopp ────────────────────────────────────────────────────
+
+    def _on_close_btn(self):
+        if not self._running:
+            self._on_close()
+            return
+        self._stop.set()
+        self._close_btn.configure(text="Stoppe …", state="disabled")
+        self._term("\nStopp angefordert – der laufende Request wird noch abgeschlossen.", "hint")
+
+    def _on_close(self):
+        if self._running:
+            messagebox.showwarning(
+                "Löschung läuft",
+                "Bitte zuerst «Stopp» drücken und das Ende abwarten.", parent=self)
+            return
+        self.grab_release()
+        self.destroy()
 
 
 # ─── Haupt-GUI ────────────────────────────────────────────────────────────────
@@ -716,15 +1125,34 @@ class KryDeleteApp(tk.Tk):
         self._status_lbl.pack(side="left")
 
     # ═══════════════════════════════════════════════════════════════════════════
-    # GDWH Tab – Link zur GDWH-API (Swagger)
+    # GDWH Tab – Swagger-Link und Löschen per DatapackageID-Liste
     # ═══════════════════════════════════════════════════════════════════════════
 
     def _build_gdwh_tab(self, parent):
+        # Hinweis oben: SB_DSM_PUNKTWOLKE löscht nur das Team GDWH (ReleaseKey)
+        info = ttk.Frame(parent)
+        info.pack(side="top", pady=(28, 0))
+        ttk.Label(
+            info, style="Hint.TLabel", font=("Segoe UI", 11, "bold"),
+            text="⚠  Datenpakete des GDS «SB_DSM_PUNKTWOLKE» löscht ausschliesslich das Team GDWH.",
+        ).pack()
+        ttk.Label(
+            info, style="Hint.TLabel", font=("Segoe UI", 10),
+            text="Zum Löschen die betroffenen DatapackageIDs per E-Mail an den GDWH-Support senden.",
+        ).pack(pady=(4, 0))
+
+        box = ttk.Frame(parent)
+        box.place(relx=0.5, rely=0.4, anchor="center")
         ttk.Button(
-            parent, text="GDWH-API (Swagger) im Browser öffnen …",
+            box, text="GDWH-API (Swagger) im Browser öffnen …",
             style="AmberBold.TButton", padding=(24, 12), cursor="hand2",
             command=self._gdwh_open_swagger,
-        ).place(relx=0.5, rely=0.4, anchor="center")
+        ).pack(fill="x")
+        ttk.Button(
+            box, text="delete via DatapackageID-List …",
+            style="AmberBold.TButton", padding=(24, 12), cursor="hand2",
+            command=lambda: GdwhIdListDialog(self),
+        ).pack(fill="x", pady=(14, 0))
 
     def _gdwh_open_swagger(self):
         """Zeigt den Pflicht-Hinweis zu den GDS-Zuständigkeiten und öffnet die
@@ -956,19 +1384,7 @@ class KryDeleteApp(tk.Tk):
         self._set_titlebar_dark(dark)
 
     def _set_titlebar_dark(self, dark: bool):
-        if not self.winfo_ismapped():
-            self.after(50, lambda: self._set_titlebar_dark(dark))
-            return
-        try:
-            hwnd  = int(self.wm_frame(), 16)
-            value = ctypes.c_int(1 if dark else 0)
-            for attr in (20, 19):
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                        hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
-                    break
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
-        except Exception:
-            pass
+        _set_titlebar_dark(self, dark)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # STAC – Event Handler
