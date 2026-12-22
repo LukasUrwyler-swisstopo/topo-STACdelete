@@ -7,6 +7,7 @@ Ausführen (im Projektordner):
 Keine echten HTTP-Requests – die GDWH-Session wird gemockt.
 """
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,11 +19,20 @@ from api.gdwh_api import (
     is_datapackage_id, is_plausible_email,
     parse_datapackage_ids, read_datapackage_id_file,
     gdwh_delete_url, gdwh_delete_import,
-    format_response_body, describe_request_error,
+    gdwh_job_id, gdwh_job_url, gdwh_get_job, gdwh_job_state, gdwh_wait_for_job,
+    format_response_body, format_job, describe_request_error,
 )
 
 ID_A = "3f2a6c1e-8b4d-4e2a-9c1f-0a1b2c3d4e5f"
 ID_B = "9B1C2D3E-4F5A-4B6C-8D7E-1F2A3B4C5D6E"
+
+# Echte Antwort auf DELETE …/imports/{id} (PROD-Log 2026-12-22)
+DELETE_JOB = {
+    "id": "3470", "user": None, "status": "Enqueued", "type": "ImportJob.DeleteImport",
+    "date": "2026-12-22T09:37:09.706184Z",
+    "url": "https://ltgdwh.adr.admin.ch/gdwh-api/v2/api/jobs/3470",
+    "result": None, "parameters": None, "log": None, "progress": 0, "duration": None,
+}
 
 
 def _response(status=200, text="", json_data=None):
@@ -151,6 +161,116 @@ class TestDeleteImport:
         factory.assert_not_called()
 
 
+class TestJobId:
+
+    def test_echte_delete_antwort(self):
+        assert gdwh_job_id(_response(json_data=DELETE_JOB)) == "3470"
+
+    @pytest.mark.parametrize("body,expected", [
+        ({"id": 3471}, "3471"),            # Zahl statt String
+        ({"jobId": "77"}, "77"),
+        ({"id": "../geodatasets"}, None),  # nie in den Pfad übernehmen
+        ({"id": ""}, None),
+        ({"status": "Enqueued"}, None),
+        (["3470"], None),
+    ])
+    def test_varianten(self, body, expected):
+        assert gdwh_job_id(_response(json_data=body)) == expected
+
+    def test_kein_json(self):
+        assert gdwh_job_id(_response(text="OK")) is None
+
+    def test_url_wie_in_der_antwort(self):
+        assert gdwh_job_url("PROD", "3470") == DELETE_JOB["url"]
+
+
+class TestJobState:
+
+    @pytest.mark.parametrize("status,state", [
+        ("Enqueued", "running"), ("Processing", "running"), ("In Progress", "running"),
+        ("Succeeded", "success"), ("COMPLETED", "success"),
+        ("Failed", "failed"), ("Cancelled", "failed"), ("Deleted", "failed"),
+        ("Irgendwas", "unknown"), (None, "unknown"),
+    ])
+    def test_status(self, status, state):
+        assert gdwh_job_state({"status": status}) == state
+
+
+class TestGetJob:
+
+    def test_request_und_antwort(self, session):
+        s, _ = session
+        s.get.return_value = _response(json_data={**DELETE_JOB, "status": "Processing"})
+        job = gdwh_get_job("PROD", "3470")
+        s.get.assert_called_once_with(DELETE_JOB["url"], timeout=(30, 60))
+        assert job["status"] == "Processing"
+
+    def test_http_fehler_wird_geworfen(self, session):
+        s, _ = session
+        r = _response(404, json_data={})
+        r.raise_for_status.side_effect = requests.HTTPError("404")
+        s.get.return_value = r
+        with pytest.raises(requests.HTTPError):
+            gdwh_get_job("INT", "1")
+
+    @pytest.mark.parametrize("env,job_id", [("TEST", "1"), ("INT", "../x"), ("INT", "")])
+    def test_unzulaessig_wird_nie_gesendet(self, session, env, job_id):
+        _, factory = session
+        with pytest.raises(ValueError):
+            gdwh_get_job(env, job_id)
+        factory.assert_not_called()
+
+
+class TestWaitForJob:
+
+    @staticmethod
+    def _wait(side_effect, stop=None, **kw):
+        polls = []
+        with patch.object(gdwh_api, "gdwh_get_job", side_effect=side_effect) as get:
+            result = gdwh_wait_for_job(
+                "PROD", "3470", stop or threading.Event(),
+                on_poll=lambda job, err, sec: polls.append((job, err)),
+                interval=0, **kw)
+        return result, polls, get
+
+    def test_bis_fertig(self):
+        jobs = [{"status": s} for s in ("Enqueued", "Processing", "Succeeded")]
+        (outcome, job, err), polls, get = self._wait(jobs)
+        assert outcome == "success" and job["status"] == "Succeeded" and err == ""
+        assert get.call_count == 3 and len(polls) == 3
+
+    def test_fehlgeschlagen(self):
+        (outcome, job, _), _, _ = self._wait([{"status": "Failed", "log": "x"}])
+        assert outcome == "failed" and job["log"] == "x"
+
+    def test_unbekannter_status_wartet_weiter(self):
+        (outcome, _, _), _, get = self._wait([{"status": "Syncing"}, {"status": "Completed"}])
+        assert outcome == "success" and get.call_count == 2
+
+    def test_stopp_ohne_abfrage(self):
+        stop = threading.Event()
+        stop.set()
+        (outcome, _, _), _, get = self._wait([], stop=stop)
+        assert outcome == "stopped"
+        get.assert_not_called()
+
+    def test_timeout(self):
+        (outcome, job, _), _, _ = self._wait([{"status": "Processing"}], timeout=0)
+        assert outcome == "timeout" and job["status"] == "Processing"
+
+    def test_fehler_in_folge(self):
+        errs = [requests.ConnectionError("weg")] * 3
+        (outcome, _, err), polls, _ = self._wait(errs, max_errors=3)
+        assert outcome == "error" and "Keine Verbindung" in err
+        assert all(job is None and e for job, e in polls)
+
+    def test_erfolgreiche_abfrage_setzt_fehlerzaehler_zurueck(self):
+        seq = [requests.ConnectionError("x"), {"status": "Processing"},
+               requests.ConnectionError("x"), {"status": "Succeeded"}]
+        (outcome, _, _), _, _ = self._wait(seq, max_errors=2)
+        assert outcome == "success"
+
+
 class TestSession:
 
     def test_direkt_ohne_proxy_mit_sspi_und_tls_pruefung(self):
@@ -180,6 +300,10 @@ class TestFormatierung:
     def test_kuerzung(self):
         body = format_response_body(_response(text="x" * 50), limit=10)
         assert body.startswith("x" * 10) and "40 Zeichen gekürzt" in body
+
+    def test_job(self):
+        assert '"status": "Enqueued"' in format_job(DELETE_JOB)
+        assert format_job(None) == "(leer)"
 
     @pytest.mark.parametrize("exc,text", [
         (requests.exceptions.SSLError("x"), "TLS-Zertifikat"),

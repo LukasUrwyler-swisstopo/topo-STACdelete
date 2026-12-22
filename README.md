@@ -128,7 +128,7 @@ Vorher erscheint der Hinweis zu den GDS oben, der mit **OK** bestätigt werden m
 
 ### delete via DatapackageID-List …
 
-Löscht mehrere Imports eines GDS auf einmal – genau wie **DELETE imports** in Swagger, nur für eine ganze Liste.
+Löscht mehrere Imports eines GDS – genau wie **DELETE imports** in Swagger, nur für eine ganze Liste, eine ID nach der anderen (siehe [Ablauf](#ablauf-immer-nur-ein-lösch-job-zur-zeit)).
 
 <img src="docs/img/gdwh_id_liste.png" width="650" alt="Fenster delete via DatapackageID-List mit geladener Beispiel-Liste">
 
@@ -140,12 +140,26 @@ Löscht mehrere Imports eines GDS auf einmal – genau wie **DELETE imports** in
    9b1c2d3e-4f5a-4b6c-8d7e-1f2a3b4c5d6e
    ```
    Siehe [TXT-Listen](#txt-listen). Zeilen ohne gültige ID (UUID) werden rot angezeigt und ignoriert.
-4. Optional **E-Mail** – das GDWH schickt dorthin die Benachrichtigung, wie in Swagger. Eine nicht plausible Adresse sperrt den Lösch-Button.
+4. Optional **E-Mail** – das GDWH schickt dorthin pro DataPackage die Abschluss-Mail, wie in Swagger. Eine nicht plausible Adresse sperrt den Lösch-Button.
 5. **IDs löschen …** → [Sicherheitsabfrage](#sicherheitsabfrage) bestätigen.
 
-Das Terminal im Fenster zeigt pro ID den **Code** (200, 400, 401, 404 …) und den **Response body** wie Swagger. Ein Fehler stoppt die übrigen IDs nicht; mit **Stopp** wird nach der laufenden ID abgebrochen. Danach bleiben nur die nicht gelöschten IDs geladen – ein neuer Versuch sendet nichts doppelt.
+#### Ablauf: immer nur ein Lösch-Job zur Zeit
 
-> Ein **2xx-Code** heisst: Löschauftrag angenommen. Die eigentliche Löschung läuft im GDWH als Job weiter; das Tool fragt diesen Job nicht ab. Ob die Löschung abgeschlossen ist, meldet das GDWH per E-Mail – ohne E-Mail-Adresse gibt es keine Benachrichtigung.
+Das GDWH synchronisiert am Ende jedes Lösch-Jobs. Läuft dann schon der nächste DELETE, bricht diese Synchronisation ab (Auskunft Team GDWH, Dezember 2026). Das Tool löscht deshalb eine ID nach der anderen:
+
+1. `DELETE …/imports/{id}` senden – das Terminal zeigt **Code** (200, 400, 401, 404 …) und **Response body** wie Swagger. Ein **2xx-Code** heisst: Löschauftrag angenommen; die Antwort enthält den Lösch-Job, z.B. `"id": "3470", "status": "Enqueued"`.
+2. Alle 10 s `GET /api/jobs/{id}` abfragen, bis der Job fertig ist. Das Terminal zeigt jeden Statuswechsel, die Statuszeile Status, Fortschritt und Laufzeit.
+3. 25 s Pause, dann die nächste ID.
+
+| Fall | Verhalten |
+|---|---|
+| DELETE abgelehnt (z.B. 400) | kein Job angelegt → weiter mit der nächsten ID |
+| keine Antwort oder Antwort ohne Job-ID | Liste hält an – unklar, ob ein Job läuft |
+| Job fehlgeschlagen | Liste hält an, Job-Inhalt im Terminal – vor einem neuen Versuch mit dem Team GDWH klären |
+| Job nach 30 Min. nicht fertig oder 6 Abfragen in Folge fehlgeschlagen | Rückfrage: **Weiter warten**, **Job ist fertig – nächste ID** (nur wenn in Swagger oder per Abschluss-Mail geprüft) oder **Liste anhalten** |
+| **Stopp** während ein Job läuft | Der Job läuft im GDWH weiter; ein neuer Start wartet zuerst auf ihn (solange das Tool offen ist) |
+
+Danach bleiben nur die IDs geladen, deren DELETE nicht angenommen wurde – ein neuer Versuch sendet nichts doppelt. Die Wartezeiten stehen in `api/gdwh_api.py`: `GDWH_JOB_POLL_S` (10 s), `GDWH_JOB_SETTLE_S` (25 s), `GDWH_JOB_TIMEOUT_S` (30 Min.).
 
 ---
 
@@ -178,7 +192,7 @@ Im Ordner `logs/` neben dem Skript (wird automatisch angelegt, nicht in Git):
 - `stac_gdwh_delete_JJJJ-MM-TT.log` – Tagesprotokoll der beiden Listen-Fenster (GDWH-IDs, STAC-HREFs) und der Swagger-Aufrufe. Löschungen im Monitor-Fenster stehen nur in ihrem eigenen Protokoll (nächste Zeile).
 - `LOG_STAC_<INT|PROD>_<Jahr>_<Area>_<Aufnahmedatum>.log` – Löschungen im Monitor-Fenster. Jahr, Area und Aufnahmedatum stammen von den gelöschten Items; bei mehreren Werten steht `multi` (beim Datum `multi_<Anzahl Items>`), ohne Wert `unbekannt`.
 - `LOG_STAC_<INT|PROD>_HREF_<Listenname>_<JJJJ-MM-TT>.log` – STAC-Löschungen per HREF-Liste
-- `LOG_GDWH_<INT|PROD>_<GDS>_<JJJJ-MM-TT>.log` – GDWH-Löschungen per ID-Liste (ID, Code, Response body)
+- `LOG_GDWH_<INT|PROD>_<GDS>_<JJJJ-MM-TT>.log` – GDWH-Löschungen per ID-Liste (ID, Code, Response body, Statuswechsel und Ergebnis jedes Lösch-Jobs)
 
 Ergibt sich derselbe Dateiname noch einmal, wird an die bestehende Datei angehängt.
 
@@ -189,7 +203,9 @@ Ergibt sich derselbe Dateiname noch einmal, wird an die bestehende Datei angehä
 | GDWH: Swagger-Seite lädt nicht | Bundesnetz/VPN prüfen. GDWH nutzt die Windows-Anmeldung des Browsers. |
 | GDWH-ID-Liste: „Python-Paket 'requests-negotiate-sspi' fehlt“ | `python -m pip install --user requests-negotiate-sspi` |
 | GDWH-ID-Liste: „Keine Verbindung zum GDWH“ | Bundesnetz/VPN prüfen. Das Tool verbindet direkt, ohne Proxy. |
-| GDWH-ID-Liste: „Keine Antwort innerhalb der Wartezeit“ | Status unbekannt – der Auftrag kann trotzdem angekommen sein. In Swagger prüfen, bevor die ID erneut gesendet wird. |
+| GDWH-ID-Liste: „Keine Antwort innerhalb der Wartezeit“ | Status unbekannt – der Auftrag kann trotzdem angekommen sein, die Liste hält deshalb an. In Swagger prüfen, bevor die ID erneut gesendet wird. |
+| GDWH-ID-Liste: Rückfrage „GDWH-Job – wie weiter?“ | Der Job dauert länger als 30 Min. oder lässt sich nicht abfragen. Im Zweifel **Weiter warten**; **Job ist fertig** nur, wenn Swagger (`GET /api/jobs/{id}`) oder die Abschluss-Mail das bestätigt. |
+| GDWH-ID-Liste: „unbekannter Status – es wird weiter gewartet“ | Das GDWH meldet einen Job-Status, den das Tool nicht kennt. Es wartet sicherheitshalber weiter (nach 30 Min. Rückfrage). Den Status-Wert in `api/gdwh_api.py` ergänzen. |
 | GDWH-ID-Liste: Code 401 | Windows-Anmeldung wird nicht akzeptiert – in Swagger mit demselben Konto testen. |
 | GDWH-ID-Liste: „TLS-Zertifikat nicht prüfbar“ | Bundes-CA fehlt im Windows-Zertifikatsspeicher – `GDWH_SSL_VERIFY` in `api/gdwh_api.py` auf eine PEM-Datei der CA setzen. |
 | GDWH-ID-Liste: Code 400 „must have the status 'Imported'“ | DataPackage ist nicht (mehr) im Status *Imported*, z.B. bereits gelöscht. |
@@ -206,9 +222,10 @@ Ergibt sich derselbe Dateiname noch einmal, wird an die bestehende Datei angehä
 ## Technische Details
 
 - **GDWH API v2** – [Swagger PROD](https://ltgdwh.adr.admin.ch/gdwh-api/v2/swagger/index.html), [Swagger INT](https://ltgdwhi.adr.admin.ch/gdwh-api/v2/swagger/index.html)
-  - Vom Tool genutzt (`api/gdwh_api.py`): `DELETE /api/geodatasets/{gdsKey}/data/imports/{datapackageId}?email=…` – die Antwort bestätigt nur den Auftrag, gelöscht wird in einem GDWH-Job
-  - Nur in Swagger, nicht im Tool: Imports auflisten `GET /api/geodatasets/{gdsKey}/data/imports`, Job-Status `GET /api/jobs/{jobId}`
-  - `SB_DSM_PUNKTWOLKE` und Werte, die keine UUID sind, weist schon der Code ab – sie werden nie gesendet
+  - Vom Tool genutzt (`api/gdwh_api.py`): `DELETE /api/geodatasets/{gdsKey}/data/imports/{datapackageId}?email=…` – die Antwort bestätigt nur den Auftrag und liefert den Lösch-Job (`id`, `status`, `url`, `progress`, `duration`); dessen Stand fragt das Tool mit `GET /api/jobs/{jobId}` ab
+  - Job-Status: live bestätigt ist bisher nur `Enqueued`. Als fertig gelten u.a. `Succeeded`/`Completed`, als fehlgeschlagen `Failed`/`Cancelled`; ein unbekannter Status gilt als «läuft noch» und wird im Terminal markiert
+  - Nur in Swagger, nicht im Tool: Imports auflisten `GET /api/geodatasets/{gdsKey}/data/imports`
+  - `SB_DSM_PUNKTWOLKE`, Werte, die keine UUID sind, und ungültige Job-IDs weist schon der Code ab – sie werden nie gesendet
   - Anmeldung per Windows SSPI/Kerberos, direkte Verbindung ohne Proxy (pro Request eine neue Session), TLS-Prüfung mit certifi + Windows-Zertifikatsspeicher
 - **STAC API** – INT `sys-data.int.bgdi.ch`, PROD `data.geo.admin.ch`
   - Lesen über v1, Schreiben (DELETE Asset/Item, Upload-Abbruch) vorerst über v0.9: v1 akzeptiert keine Basic Auth mehr, nur noch JWT (AWS Cognito)
@@ -222,7 +239,7 @@ Ergibt sich derselbe Dateiname noch einmal, wird an die bestehende Datei angehä
 ```text
 GUI_STAC_GDWH_delete.py   GUI (tkinter): Startseite, Monitor-Fenster, Listen-Dialoge
 api/stac_api.py           STAC: Items lesen, Assets/Items löschen, HEAD-Prüfung, HREF-Listen
-api/gdwh_api.py           GDWH: Imports per DatapackageID löschen
+api/gdwh_api.py           GDWH: Imports per DatapackageID löschen, auf Lösch-Jobs warten
 api/listfile.py           TXT-Listen einlesen (gemeinsam für HREFs und IDs)
 test/                     pytest-Tests
 docs/img/                 Screenshots für diese README

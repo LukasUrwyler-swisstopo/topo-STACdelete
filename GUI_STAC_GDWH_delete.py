@@ -16,7 +16,9 @@ Tab 2 – GDWH Imports:
     über die GDWH-Imports manuell gelöscht werden. Vorher erscheint ein
     Pflicht-Hinweis, welche GDS selbst gelöscht werden dürfen.
   - «delete via DatapackageID-List»: löscht Imports eines GDS (INT/PROD) anhand
-    einer TXT-Datei mit DataPackage-IDs, wie «DELETE imports» in Swagger.
+    einer TXT-Datei mit DataPackage-IDs, wie «DELETE imports» in Swagger –
+    eine ID nach der anderen: Vor dem nächsten DELETE wartet das Tool, bis der
+    GDWH-Job fertig ist (parallele Lösch-Jobs stören die GDWH-Synchronisation).
     Anmeldung: Windows SSPI (requests-negotiate-sspi).
 
 Autor: (basierend auf util_stac_delete_ram.py von David Oesch)
@@ -33,6 +35,7 @@ import concurrent.futures
 import json
 import logging
 import textwrap
+import time
 import webbrowser
 from email.utils import parsedate
 from pathlib import Path
@@ -52,9 +55,11 @@ from api.stac_api import (
 from api.listfile import read_list_text
 from api.gdwh_api import (
     GDWH_ENVIRONMENTS, GDWH_DELETE_GDS_KEYS,
+    GDWH_JOB_POLL_S, GDWH_JOB_SETTLE_S,
     read_datapackage_id_file, is_plausible_email,
     gdwh_delete_url, gdwh_delete_import,
-    format_response_body, describe_request_error,
+    gdwh_job_id, gdwh_job_state, gdwh_wait_for_job,
+    format_response_body, format_job, describe_request_error,
 )
 
 # Offizielle Swagger-Oberfläche der GDWH-API (PROD) für die manuelle Löschung.
@@ -399,7 +404,9 @@ class GdwhConfirmDialog(_BaseConfirmDialog):
                 f"DataPackages:          {self._id_count}\n"
                 f"E-Mail:                    {self._email or '(keine)'}\n\n"
                 "Alle importierten Daten dieser DataPackages werden im GDWH\n"
-                "permanent gelöscht (wie «DELETE imports» in Swagger).")
+                "permanent gelöscht (wie «DELETE imports» in Swagger).\n\n"
+                "Ablauf: ein DataPackage nach dem anderen – vor dem nächsten\n"
+                f"DELETE wartet das Tool, bis der GDWH-Job fertig ist, plus {GDWH_JOB_SETTLE_S} s.")
 
 
 # ─── Pop-ups «Löschen per TXT-Liste» (GDWH-IDs, STAC-HREFs) ──────────────────
@@ -615,17 +622,24 @@ class GdwhIdListDialog(_ListDeleteDialog):
     einer TXT-Datei mit DataPackage-IDs (eine pro Zeile), wie «DELETE imports»
     in Swagger. Das Terminal zeigt pro ID den Code und den Response body.
 
-    Die IDs laufen nacheinander in einem Worker-Thread; ein Fehler stoppt den
-    Rest nicht. Danach bleiben nur die nicht gelöschten IDs geladen, damit ein
-    neuer Versuch nichts doppelt sendet."""
+    Immer nur ein Lösch-Job zur Zeit (parallele Jobs stören die GDWH-
+    Synchronisation): Nach jedem angenommenen DELETE wartet der Worker, bis der
+    GDWH-Job fertig ist, dann GDWH_JOB_SETTLE_S Sekunden – erst dann folgt die
+    nächste ID. Ohne Antwort, ohne Job-ID oder bei einem fehlgeschlagenen Job
+    hält die Liste an; ein abgelehnter DELETE (kein Job angelegt) stoppt den
+    Rest nicht. Danach bleiben nur die nicht angenommenen IDs geladen, damit
+    ein neuer Versuch nichts doppelt sendet."""
 
     _TITLE      = "GDWH  –  delete via DatapackageID-List"
     _ENVS       = GDWH_ENVIRONMENTS
     _DEL_LABEL  = "IDs löschen …"
     _FILE_TITLE = "TXT-Datei mit DatapackageIDs wählen"
     _FILE_HINT  = "eine ID pro Zeile, alle aus demselben GDS"
-    _TERM_INTRO = ("Pro DatapackageID:  DELETE …/api/geodatasets/{gdsKey}/data/imports/"
-                   "{datapackageId}\nCode und Response body erscheinen hier – wie in Swagger.")
+    _TERM_INTRO = (
+        "Pro DatapackageID:  DELETE …/api/geodatasets/{gdsKey}/data/imports/{datapackageId}\n"
+        "Code und Response body erscheinen hier – wie in Swagger.\n"
+        f"Danach wartet das Tool, bis der GDWH-Job fertig ist (GET …/api/jobs/{{id}} alle "
+        f"{GDWH_JOB_POLL_S} s),\nplus {GDWH_JOB_SETTLE_S} s Pause – erst dann folgt die nächste ID.")
 
     def __init__(self, app: "KryDeleteApp"):
         self._ids: List[str] = []
@@ -740,8 +754,10 @@ class GdwhIdListDialog(_ListDeleteDialog):
                          daemon=True).start()
 
     def _delete_one(self, env: str, gds: str, email: str, pid: str,
-                    slog: logging.Logger) -> bool:
-        """Ein DELETE inkl. Terminal-/Log-Ausgabe. True = Statuscode 2xx."""
+                    slog: logging.Logger) -> Tuple[str, Optional[str]]:
+        """Ein DELETE inkl. Terminal-/Log-Ausgabe. Rückgabe (ergebnis, Job-ID):
+        'ok' (2xx), 'rejected' (anderer Code – kein Job angelegt) oder
+        'no_answer' (keine HTTP-Antwort – unklar, ob ein Job läuft)."""
         try:
             r = gdwh_delete_import(env, gds, pid, email)
         except (requests.RequestException, ValueError) as exc:
@@ -750,7 +766,7 @@ class GdwhIdListDialog(_ListDeleteDialog):
             self._term(textwrap.indent(msg, "  "), "err")
             slog.error(f"{pid}  keine Antwort  {exc}")
             self._app._file_logger.error(f"[GDWH] {env} {gds} {pid}: {exc}")
-            return False
+            return "no_answer", None
         ok   = 200 <= r.status_code < 300
         body = format_response_body(r)
         self._term(f"  Code: {r.status_code} {r.reason or ''}".rstrip(), "ok" if ok else "err")
@@ -759,13 +775,162 @@ class GdwhIdListDialog(_ListDeleteDialog):
         (slog.info if ok else slog.error)(log_line)
         (self._app._file_logger.info if ok else self._app._file_logger.error)(
             f"[GDWH] {env} {gds} DELETE {log_line}")
-        return ok
+        return ("ok", gdwh_job_id(r)) if ok else ("rejected", None)
+
+    # ── Warten auf den GDWH-Job ───────────────────────────────────────────────
+
+    def _await_job(self, env: str, job_id: str, label: str, slog: logging.Logger) -> str:
+        """Wartet, bis der Lösch-Job fertig ist; label = Präfix der Statuszeile.
+        Rückgabe 'success', 'failed', 'confirmed' (vom Nutzer als fertig
+        bestätigt) oder 'stopped'."""
+        self._term(f"  Job {job_id}: warte auf Abschluss – Abfrage alle {GDWH_JOB_POLL_S} s …",
+                   "dim")
+        t0, last_status = time.monotonic(), [None]
+
+        def on_poll(job: Optional[Dict], error: str, elapsed: float):
+            clock = datetime.now().strftime("%H:%M:%S")
+            if error:
+                self._term(f"  {clock}  Job-Abfrage fehlgeschlagen: {error.splitlines()[0]}",
+                           "hint")
+                return
+            status = str(job.get("status") or "?")
+            if status != last_status[0]:   # Terminal/Log nur bei Statuswechsel
+                last_status[0] = status
+                unknown = gdwh_job_state(job) == "unknown"
+                self._term(f"  {clock}  Job {job_id}: {status}"
+                           + ("  (unbekannter Status – es wird weiter gewartet)" if unknown else ""),
+                           "hint" if unknown else None)
+                slog.info(f"Job {job_id}  Status {status}")
+            progress = job.get("progress")
+            text = (f"{label}Job {job_id}: {status}"
+                    + (f" · {progress} %" if progress not in (None, "") else "")
+                    + f" · {int(elapsed // 60)}:{int(elapsed % 60):02d} min")
+            self._ui(lambda: self._status_lbl.configure(text=text, style="TLabel"))
+
+        while True:
+            outcome, job, error = gdwh_wait_for_job(env, job_id, self._stop, on_poll)
+            if outcome == "stopped":
+                self._term(f"  Job {job_id}: Warten abgebrochen – der Job läuft im GDWH weiter.",
+                           "hint")
+                return outcome
+            status = str((job or {}).get("status") or "unbekannt")
+            if outcome in ("success", "failed"):
+                ok       = outcome == "success"
+                duration = (job or {}).get("duration")
+                line     = (f"Job {job_id}: {'fertig' if ok else 'FEHLGESCHLAGEN'} ({status}"
+                            + (f", Dauer {duration}" if duration else "") + ")")
+                self._term(f"  {line}", "ok" if ok else "err")
+                if not ok:
+                    self._term("  Job:\n" + textwrap.indent(format_job(job), "    "))
+                compact = ' '.join(format_job(job).split())[:500]
+                (slog.info if ok else slog.error)(f"{line}  {compact}")
+                (self._app._file_logger.info if ok else self._app._file_logger.error)(
+                    f"[GDWH] {env} {line}")
+                return outcome
+
+            # Timeout oder Abfrage wiederholt fehlgeschlagen → Nutzer entscheidet
+            waited = int((time.monotonic() - t0) // 60)
+            reason = (f"Job {job_id} ist nach {waited} Min. noch nicht fertig.\n"
+                      f"Letzter Status: {status}" if outcome == "timeout" else
+                      f"Der Stand von Job {job_id} lässt sich nicht abfragen:\n{error}")
+            self._term(f"  {reason.splitlines()[0].rstrip('.:')} – Rückfrage …", "hint")
+            slog.warning(" ".join(reason.split()))
+            choice = self._ask_from_worker(lambda: self._ask_overdue(
+                f"{reason}\n\nDer Job läuft im GDWH so oder so weiter. Die nächste ID erst "
+                "löschen, wenn er fertig ist – im GDWH (Swagger «GET jobs») oder an der "
+                "Abschluss-Mail prüfen."))
+            if choice == "wait":
+                self._term(f"  Job {job_id}: weiter warten …", "dim")
+                continue
+            if choice == "done":
+                self._term(f"  Job {job_id}: vom Nutzer als fertig bestätigt", "hint")
+                slog.info(f"Job {job_id}  vom Nutzer als fertig bestätigt (Status {status})")
+                self._app._file_logger.info(f"[GDWH] {env} Job {job_id}: als fertig bestätigt")
+                return "confirmed"
+            self._term(f"  Job {job_id}: Liste angehalten – der Job läuft im GDWH weiter.", "hint")
+            return "stopped"
+
+    def _ask_from_worker(self, fn):
+        """fn (Dialog) im Tk-Hauptthread ausführen und auf das Ergebnis warten."""
+        done, box = threading.Event(), {}
+
+        def run():
+            try:
+                box["value"] = fn()
+            finally:
+                done.set()
+        self._ui(run)
+        done.wait()
+        return box.get("value", "stop")
+
+    def _ask_overdue(self, text: str) -> str:
+        """Rückfrage bei Timeout/Abfragefehlern: 'wait', 'done' oder 'stop'
+        (auch beim Schliessen des Fensters – anhalten ist die sichere Wahl)."""
+        T, choice = self._T, ["stop"]
+        win = tk.Toplevel(self)
+        win.title("GDWH-Job – wie weiter?")
+        win.configure(bg=T["panel"])
+        win.resizable(False, False)
+        win.transient(self)
+        tk.Label(win, text=text, bg=T["panel"], fg=T["fg"], font=("Segoe UI", 10),
+                 justify="left", wraplength=560).pack(anchor="w", padx=20, pady=(16, 12))
+        row = ttk.Frame(win, padding=(20, 0, 20, 16))
+        row.pack(fill="x")
+
+        def pick(value: str):
+            choice[0] = value
+            win.destroy()
+
+        for value, caption in (("stop", "Liste anhalten"),
+                               ("done", "Job ist fertig – nächste ID"),
+                               ("wait", "Weiter warten")):
+            ttk.Button(row, text=caption, command=lambda v=value: pick(v)
+                       ).pack(side="right", padx=(8, 0))
+        win.protocol("WM_DELETE_WINDOW", lambda: pick("stop"))
+        _set_titlebar_dark(win, self._app._dark)
+        win.bell()
+        win.grab_set()
+        win.focus_set()
+        self.wait_window(win)
+        self.grab_set()   # Grab zurück ans Listen-Fenster
+        return choice[0]
+
+    def _settle(self, label: str) -> bool:
+        """Pause nach Job-Ende vor dem nächsten DELETE; False bei Stopp."""
+        self._term(f"  Pause {GDWH_JOB_SETTLE_S} s vor dem nächsten DELETE", "dim")
+        for left in range(GDWH_JOB_SETTLE_S, 0, -1):
+            self._ui(lambda left=left: self._status_lbl.configure(
+                text=f"{label}Pause – nächster DELETE in {left} s", style="TLabel"))
+            if self._stop.wait(1):
+                return False
+        return True
+
+    def _wait_open_job(self, env: str, slog: logging.Logger) -> bool:
+        """Wartet auf einen Lösch-Job, der beim letzten Stopp noch lief.
+        False = Liste nicht starten (Stopp oder Job fehlgeschlagen)."""
+        job_id = self._app._gdwh_open_jobs.get(env)
+        if not job_id:
+            return True
+        self._term(f"\nJob {job_id} vom letzten Lauf war beim Stopp noch nicht fertig – "
+                   "zuerst darauf warten.", "hint")
+        outcome = self._await_job(env, job_id, "", slog)
+        if outcome == "stopped":
+            return False
+        self._app._gdwh_open_jobs.pop(env, None)
+        if outcome == "failed":
+            self._term("  Dieser Job ist fehlgeschlagen → Liste nicht gestartet. Erst mit dem "
+                       "Team GDWH klären, dann erneut starten.", "hint")
+            return False
+        return self._settle("")
+
+    # ── Ablauf ────────────────────────────────────────────────────────────────
 
     def _worker(self, env: str, gds: str, email: str, ids: List[str],
                 slog: logging.Logger):
         total = len(ids)
-        done_ok: List[str] = []
-        failed:  List[str] = []
+        # ok = Job fertig, open = angenommen, Job nicht abgeschlossen,
+        # failed = DELETE abgelehnt/ohne Antwort, job_failed = Job fehlgeschlagen
+        res: Dict[str, List[str]] = {"ok": [], "open": [], "failed": [], "job_failed": []}
         base = GDWH_ENVIRONMENTS[env]
         head = (f"DELETE imports  ·  {env}  ·  {gds}  ·  {total} DataPackage(s)  ·  "
                 f"E-Mail: {email or '(keine)'}")
@@ -773,41 +938,84 @@ class GdwhIdListDialog(_ListDeleteDialog):
         slog.info(head)
         self._app._file_logger.info(f"[GDWH] Start: {head}")
         try:
+            if not self._wait_open_job(env, slog):
+                return
             for i, pid in enumerate(ids, 1):
                 if self._stop.is_set():
                     break
-                self._ui(lambda i=i: self._status_lbl.configure(
-                    text=f"Lösche {i} / {total} …", style="TLabel"))
+                label = f"[{i}/{total}]  "
+                self._ui(lambda label=label: self._status_lbl.configure(
+                    text=f"{label}DELETE …", style="TLabel"))
                 # Basis-URL steht im Kopf; pro ID nur der Pfad (bricht sonst um)
                 path = gdwh_delete_url(env, gds, pid)[len(base) - 1:]
                 self._term(f"\n[{i}/{total}]  DELETE {path}", "head")
-                (done_ok if self._delete_one(env, gds, email, pid, slog) else failed).append(pid)
+                result, job_id = self._delete_one(env, gds, email, pid, slog)
                 self._ui(lambda i=i: self._progress.configure(value=i))
+
+                if result == "rejected":    # kein Job angelegt → gefahrlos weiter
+                    res["failed"].append(pid)
+                    continue
+                if result == "no_answer":
+                    res["failed"].append(pid)
+                    self._term("  Ohne Antwort ist unklar, ob ein Lösch-Job läuft → Liste "
+                               "angehalten.\n  Erst im GDWH prüfen bzw. die Abschluss-Mail "
+                               "abwarten.", "hint")
+                    break
+                if not job_id:
+                    res["open"].append(pid)
+                    self._term("  Antwort ohne Job-ID – Abschluss nicht prüfbar → Liste "
+                               "angehalten.\n  Erst nach der Abschluss-Mail weiterlöschen.",
+                               "hint")
+                    break
+
+                self._app._gdwh_open_jobs[env] = job_id
+                outcome = self._await_job(env, job_id, label, slog)
+                if outcome == "stopped":
+                    res["open"].append(pid)
+                    break
+                self._app._gdwh_open_jobs.pop(env, None)
+                if outcome == "failed":
+                    res["job_failed"].append(pid)
+                    self._term("  Lösch-Job fehlgeschlagen → Liste angehalten. Vor dem "
+                               "nächsten Versuch mit dem Team GDWH klären.", "hint")
+                    break
+                res["ok"].append(pid)
+                if i < total and not self._settle(label):
+                    break
         except Exception as exc:
             # z.B. requests-negotiate-sspi fehlt (RuntimeError) – betrifft alle IDs
             self._term(f"\nAbbruch: {exc}", "err")
             slog.exception("Abbruch")
             self._app._file_logger.exception("[GDWH] Abbruch der ID-Listen-Löschung")
         finally:
-            self._ui(lambda: self._finish(env, gds, email, ids, done_ok, failed, slog))
+            self._ui(lambda: self._finish(env, gds, email, ids, res, slog))
 
     def _finish(self, env: str, gds: str, email: str, ids: List[str],
-                done_ok: List[str], failed: List[str], slog: logging.Logger):
+                res: Dict[str, List[str]], slog: logging.Logger):
         self._running = False
-        ok_set   = set(done_ok)
-        not_sent = len(ids) - len(done_ok) - len(failed)
-        # Nur nicht gelöschte IDs bleiben geladen → ein neuer Versuch sendet nichts doppelt
-        self._ids = [pid for pid in ids if pid not in ok_set]
+        accepted = set(res["ok"]) | set(res["open"])
+        n_failed = len(res["failed"]) + len(res["job_failed"])
+        not_sent = len(ids) - len(accepted) - n_failed
+        # Angenommene IDs fallen weg → ein neuer Versuch sendet nichts doppelt
+        self._ids = [pid for pid in ids if pid not in accepted]
 
-        parts = [f"{len(done_ok)} × 2xx (Löschauftrag angenommen)", f"{len(failed)} Fehler"]
+        parts = [f"{len(res['ok'])} gelöscht (Job fertig)"]
+        if res["open"]:
+            parts.append(f"{len(res['open'])} angenommen, Job nicht abgeschlossen")
+        if res["job_failed"]:
+            parts.append(f"{len(res['job_failed'])} Job fehlgeschlagen")
+        parts.append(f"{len(res['failed'])} DELETE-Fehler")
         if not_sent:
             parts.append(f"{not_sent} nicht gesendet")
         summary = "Fertig: " + ", ".join(parts)
-        self._term("\n" + "─" * 78 + f"\n{summary}", "ok" if not self._ids else "hint")
-        if done_ok:
-            self._term("Die Löschung läuft im GDWH als Job weiter – "
-                       + (f"Abschluss-Mail an {email}." if email
-                          else "ohne E-Mail keine Abschluss-Benachrichtigung."), "dim")
+        self._term("\n" + "─" * 78 + f"\n{summary}",
+                   "ok" if not self._ids and not res["open"] else "hint")
+        open_job = self._app._gdwh_open_jobs.get(env)
+        if open_job:
+            self._term(f"Job {open_job} läuft im GDWH weiter – ein neuer Start wartet "
+                       "zuerst darauf.", "hint")
+        if accepted and email:
+            self._term(f"Abschluss-Mails vom GDWH gehen an {email}.", "dim")
         if self._ids:
             self._term("Nicht gelöscht (bleiben für einen neuen Versuch geladen):", "hint")
             self._term("\n".join(f"  {pid}" for pid in self._ids))
@@ -820,7 +1028,9 @@ class GdwhIdListDialog(_ListDeleteDialog):
             style="Hint.TLabel" if self._ids else "Dim.TLabel")
         self._lock(False)
         self._update_state()
-        short = f"Fertig: {len(done_ok)} OK, {len(failed)} Fehler"
+        short = f"Fertig: {len(res['ok'])} gelöscht, {n_failed} Fehler"
+        if res["open"]:
+            short += f", {len(res['open'])} Job offen"
         if not_sent:
             short += f", {not_sent} nicht gesendet"
         self._status_lbl.configure(text=short, style="TLabel")
@@ -1279,6 +1489,11 @@ class KryDeleteApp(tk.Tk):
         # (nicht schon beim reinen Fetch) – danach zeigt der Button dauerhaft
         # die "aktualisieren"-Variante. Reset bei Umgebungswechsel.
         self._items_loaded_once: bool = False
+
+        # GDWH-Lösch-Job je Umgebung, der beim Stopp noch lief (env → Job-ID).
+        # Am App-Objekt, damit auch ein neu geöffnetes ID-Listen-Fenster zuerst
+        # darauf wartet – nie zwei Lösch-Jobs gleichzeitig.
+        self._gdwh_open_jobs: Dict[str, str] = {}
 
         self._file_logger = self._setup_file_logger()
         self._build_ui()
